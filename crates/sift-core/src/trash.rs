@@ -104,6 +104,39 @@ pub struct Trash {
     /// The history file exists but can't be read or set aside. Sift won't move
     /// anything it couldn't write down, nor overwrite the file.
     blocked: Option<String>,
+    /// Batches rebuilt from manifests in this session. Auto-purge leaves them
+    /// alone until the next launch, so the user sees them in History first.
+    recovered: Vec<String>,
+    /// Off only in tests: everything goes to `fallback_root`, never to the
+    /// real `.sift-trash` of the drive the test runs on.
+    drive_trash: bool,
+}
+
+/// A manifest found on disk is only trusted when every entry points where
+/// Sift itself would have put it: `stored` is `<batch dir>\<n>\<name>`, and
+/// `original` is a movable path on the same drive. Anything else (a planted
+/// or edited manifest) could make purge or restore touch arbitrary files.
+fn manifest_entry_ok(batch_dir: &Path, e: &Entry) -> bool {
+    let plain = |p: &Path| p.components().all(|c| !matches!(c, Component::ParentDir | Component::CurDir));
+    if !plain(&e.stored) || !plain(&e.original) {
+        return false;
+    }
+    let Some(slot) = e.stored.parent() else { return false };
+    let same = |a: &Path, b: &Path| {
+        let n = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+        n(a) == n(b)
+    };
+    if !slot.parent().is_some_and(|p| same(p, batch_dir)) || e.stored.file_name().is_none() {
+        return false;
+    }
+    if !slot.file_name().map(|n| !n.is_empty() && n.to_string_lossy().chars().all(|c| c.is_ascii_digit())).unwrap_or(false) {
+        return false;
+    }
+    let drive = |p: &Path| p.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+    if drive(&e.original) != drive(batch_dir) {
+        return false;
+    }
+    check_movable(&e.original).is_ok()
 }
 
 fn read_history(path: &Path) -> Result<History, String> {
@@ -234,9 +267,14 @@ fn friendly(e: &io::Error) -> String {
 impl Trash {
     pub fn open(history_path: PathBuf, fallback_root: PathBuf) -> Self {
         let (history, notice, needs_recovery, blocked) = load_history(&history_path);
-        let mut t = Self { history_path, fallback_root, history, notice, needs_recovery, blocked };
+        let mut t = Self { history_path, fallback_root, history, notice, needs_recovery, blocked, recovered: Vec::new(), drive_trash: true };
         t.settle_pending();
         t
+    }
+
+    #[cfg(test)]
+    pub fn open_isolated(history_path: PathBuf, trash_root: PathBuf) -> Self {
+        Self { drive_trash: false, ..Self::open(history_path, trash_root) }
     }
 
     /// Something worth telling the user, if any.
@@ -303,6 +341,22 @@ impl Trash {
         });
     }
 
+    /// `history.json.bak` is one save behind, so it can list items as in the
+    /// trash that were since purged or restored. Check each against the disk.
+    /// Items on a drive that isn't connected can't be checked and stay as they are.
+    fn match_disk(&mut self) {
+        for b in self.history.batches.iter_mut() {
+            let BatchKind::Quarantine { entries } = &mut b.kind else { continue };
+            for e in entries.iter_mut().filter(|e| e.state == EntryState::InTrash) {
+                let gone = matches!(fs::symlink_metadata(&e.stored), Err(err) if err.kind() == io::ErrorKind::NotFound);
+                if !gone || volume_root(&e.stored).is_some_and(|v| !v.exists()) {
+                    continue;
+                }
+                e.state = if fs::symlink_metadata(&e.original).is_ok() { EntryState::Restored } else { EntryState::Purged };
+            }
+        }
+    }
+
     /// Rebuild missing batches from the `manifest.json` files in
     /// `<volume>\.sift-trash\<batch>\`. Items whose stored copy is gone are
     /// not brought back. Returns how many batches were added.
@@ -314,6 +368,9 @@ impl Trash {
         roots.push(self.fallback_root.clone());
         roots.sort();
         roots.dedup();
+        if self.needs_recovery {
+            self.match_disk();
+        }
         let mut added = 0;
         for root in roots {
             let Ok(rd) = fs::read_dir(&root) else { continue };
@@ -323,7 +380,15 @@ impl Trash {
                 if self.history.batches.iter().any(|b| b.id == batch.id) {
                     continue;
                 }
+                // the folder must be the batch's own, and every entry must point inside it
+                if d.file_name().to_string_lossy() != batch.id.as_str() {
+                    continue;
+                }
                 let BatchKind::Quarantine { entries } = &mut batch.kind else { continue };
+                let batch_dir = d.path();
+                if entries.is_empty() || !entries.iter().all(|e| manifest_entry_ok(&batch_dir, e)) {
+                    continue;
+                }
                 for e in entries.iter_mut() {
                     if e.state == EntryState::Pending || e.state == EntryState::InTrash {
                         e.state = if fs::symlink_metadata(&e.stored).is_ok() {
@@ -338,13 +403,20 @@ impl Trash {
                 if batch.bytes_in_trash() == 0 {
                     continue;
                 }
+                self.recovered.push(batch.id.clone());
                 self.history.batches.push(batch);
                 added += 1;
             }
         }
         if added > 0 {
             self.history.batches.sort_by_key(|b| b.created);
-            let _ = self.save();
+        }
+        // write the repaired history back now: until then there is no history.json
+        if added > 0 || self.needs_recovery {
+            if let Err(e) = self.save() {
+                let msg = format!("The repaired history couldn't be saved yet ({e}).");
+                self.notice = Some(self.notice.take().map_or(msg.clone(), |n| format!("{n} {msg}")));
+            }
         }
         self.needs_recovery = false;
         if added > 0 {
@@ -404,7 +476,7 @@ impl Trash {
 
     /// The trash folder for the drive holding `p`, created on demand.
     fn root_for(&self, p: &Path) -> PathBuf {
-        if let Some(vol) = volume_root(p) {
+        if let Some(vol) = volume_root(p).filter(|_| self.drive_trash) {
             let t = vol.join(TRASH_DIR);
             if t.is_dir() {
                 return t;
@@ -611,7 +683,13 @@ impl Trash {
     /// Auto-cleanup: purge batches older than `days`.
     pub fn purge_older_than(&mut self, days: i64) -> Outcome {
         let cutoff = now() - days * 86_400;
-        let ids: Vec<String> = self.history.batches.iter().filter(|b| b.created < cutoff && b.bytes_in_trash() > 0).map(|b| b.id.clone()).collect();
+        let ids: Vec<String> = self
+            .history
+            .batches
+            .iter()
+            .filter(|b| b.created < cutoff && b.bytes_in_trash() > 0 && !self.recovered.contains(&b.id))
+            .map(|b| b.id.clone())
+            .collect();
         self.purge_ids(&ids)
     }
 

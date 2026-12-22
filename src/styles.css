@@ -437,6 +437,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 .about-name .mono { font-size: 16px; color: var(--muted); font-weight: 500; }
 .about-pill { font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase; padding: 3px 7px; border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent); color: var(--ok); }
 .about-pill.pill-update { border-color: var(--accent); color: var(--bg); background: var(--accent); }
+.about-pill.pill-failed { border-color: color-mix(in srgb, var(--warn) 45%, transparent); color: var(--warn); }
 .about-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
 .about-meta > * + *::before { content: "·"; margin-right: 14px; color: var(--dim); }
 .about-meta .link { font-size: 11px; }

@@ -50,7 +50,8 @@ export function LargeFiles({ version }: { version: number }) {
       (type === "all" || category(f.path) === type) &&
       (age === "any" || (f.modified > 0 && f.modified < cutoff)),
   );
-  const pickedFiles = files.filter((f) => picked.has(f.path));
+  // only files on screen are acted on: picks hidden by a filter wait until they're shown again
+  const pickedFiles = shown.filter((f) => picked.has(f.path));
   const pickedSize = pickedFiles.reduce((a, f) => a + f.size, 0);
   const allShownPicked = shown.length > 0 && shown.every((f) => picked.has(f.path));
 
@@ -68,7 +69,10 @@ export function LargeFiles({ version }: { version: number }) {
 
   async function trashPicked() {
     const label = `${count(pickedFiles.length)} large file${pickedFiles.length === 1 ? "" : "s"}`;
-    if (await trash(pickedFiles.map((f) => f.path), pickedSize, label)) setPicked(new Set());
+    if (await trash(pickedFiles.map((f) => f.path), pickedSize, label)) {
+      const moved = new Set(pickedFiles.map((f) => f.path));
+      setPicked(new Set([...picked].filter((p) => !moved.has(p))));
+    }
   }
 
   return (

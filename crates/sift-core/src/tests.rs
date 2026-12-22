@@ -7,6 +7,19 @@ fn write(p: &Path, bytes: usize, fill: u8) {
     fs::write(p, vec![fill; bytes]).unwrap();
 }
 
+/// A scratch folder inside the repo's target/, not the system temp folder: on
+/// Windows that one is in AppData, which suggestions are kept out of.
+fn tmp() -> tempfile::TempDir {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("target").join("test-tmp");
+    fs::create_dir_all(&base).unwrap();
+    // `canonicalize` would add \\?\ on Windows; dropping the `..` by hand keeps plain paths
+    let base = base.components().fold(std::path::PathBuf::new(), |mut p, c| {
+        if c == std::path::Component::ParentDir { p.pop(); } else { p.push(c); }
+        p
+    });
+    tempfile::tempdir_in(base).unwrap()
+}
+
 fn small_opts() -> (ScanOptions, SuggestOptions) {
     (
         ScanOptions { big_file_min: 1000, threads: 2 },
@@ -15,7 +28,7 @@ fn small_opts() -> (ScanOptions, SuggestOptions) {
 }
 
 fn fixture() -> tempfile::TempDir {
-    let t = tempfile::tempdir().unwrap();
+    let t = tmp();
     let r = t.path();
     write(&r.join("web/app/node_modules/react/index.js"), 5000, 1);
     write(&r.join("web/app/node_modules/react/node_modules/x/y.js"), 700, 1); // nested: not separately flagged
@@ -131,7 +144,7 @@ fn report_serializes() {
 // ------------------------------------------------------------------ trash
 
 fn trash_in(t: &tempfile::TempDir) -> crate::Trash {
-    crate::Trash::open(t.path().join("state/history.json"), t.path().join("trash"))
+    crate::Trash::open_isolated(t.path().join("state/history.json"), t.path().join("trash"))
 }
 
 #[test]
@@ -216,9 +229,10 @@ fn protected_paths_are_refused() {
         assert!(check_movable(Path::new(&home)).is_err());
         assert!(check_movable(Path::new(&home).parent().unwrap()).is_err(), "folder containing home");
     }
-    assert!(check_movable(Path::new("/x/.sift-trash/1/a")).is_err());
-    assert!(check_movable(Path::new("/x/pagefile.sys")).is_err());
-    assert!(check_movable(Path::new("/tmp/some/project/node_modules")).is_ok());
+    let root = Path::new(if cfg!(windows) { "C:\\" } else { "/" });
+    assert!(check_movable(&root.join("x/.sift-trash/1/a")).is_err());
+    assert!(check_movable(&root.join("x/pagefile.sys")).is_err());
+    assert!(check_movable(&root.join("work/project/node_modules")).is_ok());
     assert!(check_movable(Path::new("relative/path")).is_err());
 }
 
@@ -269,7 +283,7 @@ fn ignored_paths_are_never_suggested() {
 
 #[test]
 fn full_check_rejects_sample_lookalikes() {
-    let t = tempfile::tempdir().unwrap();
+    let t = tmp();
     let size = 4 * 1024 * 1024;
     let a = t.path().join("a.bin");
     let b = t.path().join("b.bin");
@@ -312,7 +326,7 @@ fn snapshot_round_trips() {
 
 #[test]
 fn cargo_target_needs_a_manifest() {
-    let t = tempfile::tempdir().unwrap();
+    let t = tmp();
     let r = t.path();
     write(&r.join("crate/Cargo.toml"), 10, 1);
     write(&r.join("crate/target/debug/big.rlib"), 5000, 2);
@@ -481,7 +495,7 @@ fn history_in_an_unusable_place_blocks_cleanups() {
     let t = fixture();
     let blocker = t.path().join("blocker");
     fs::write(&blocker, b"x").unwrap();
-    let mut tr = crate::Trash::open(blocker.join("history.json"), t.path().join("trash"));
+    let mut tr = crate::Trash::open_isolated(blocker.join("history.json"), t.path().join("trash"));
     let f = t.path().join("art/scene.blend1");
     let o = tr.quarantine("blend", &[(f.clone(), 1200)], false);
     assert_eq!((o.done, f.exists()), (0, true));
@@ -566,4 +580,155 @@ fn unreadable_history_blocks_cleanups_instead_of_being_overwritten() {
     assert!(f.exists());
     fs::set_permissions(&h, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(trash_in(&t).history().batches.len(), 1, "history untouched");
+}
+
+#[test]
+fn planted_manifests_are_not_trusted() {
+    let t = fixture();
+    let victim = t.path().join("media/other.mp4");
+    let trash_root = t.path().join("trash");
+    let make = |id: &str, stored: &Path, original: &Path| {
+        let dir = trash_root.join(id);
+        fs::create_dir_all(dir.join("0")).unwrap();
+        let batch = serde_json::json!({
+            "id": id, "created": 1, "label": "planted", "kind": "quarantine",
+            "entries": [{ "original": original, "stored": stored, "bytes": 2500, "state": "in_trash" }]
+        });
+        fs::write(dir.join("manifest.json"), serde_json::to_vec(&batch).unwrap()).unwrap();
+    };
+    // stored points outside the batch folder
+    make("evil1", &victim, &t.path().join("art/gone.bin"));
+    // folder name doesn't match the batch id
+    make("evil2", &trash_root.join("other/0/other.mp4"), &t.path().join("art/gone.bin"));
+    // climbs out with ..
+    make("evil3", &trash_root.join("evil3/0/../../../media/other.mp4"), &t.path().join("art/gone.bin"));
+
+    let mut tr = trash_in(&t); // no history yet: recovery runs, as on a fresh install
+    assert!(tr.needs_recovery() || tr.history().batches.is_empty());
+    assert_eq!(tr.recover_from_manifests(&[]), 0);
+    tr.purge_older_than(0);
+    assert!(victim.exists(), "a planted manifest must never make purge delete files outside the trash");
+}
+
+#[test]
+fn recovered_batches_wait_one_launch_before_auto_purge() {
+    let t = fixture();
+    let a = t.path().join("art/scene.blend1");
+    let mut tr = trash_in(&t);
+    tr.quarantine("only", &[(a.clone(), 1200)], false);
+    drop(tr);
+    fs::remove_file(history_file(&t)).unwrap();
+    fs::remove_file(history_file(&t).with_extension("json.bak")).ok();
+
+    let mut tr = trash_in(&t);
+    assert_eq!(tr.recover_from_manifests(&[]), 1);
+    tr.purge_older_than(-1); // everything counts as old
+    assert_eq!(tr.bytes_in_trash(), 1200, "not purged on the launch that found it");
+    drop(tr);
+
+    let mut tr = trash_in(&t);
+    tr.purge_older_than(-1);
+    assert_eq!(tr.bytes_in_trash(), 0, "purged normally on a later launch");
+}
+
+#[test]
+fn folders_containing_onedrive_count_as_synced() {
+    use crate::protect::in_synced;
+    let r = std::path::PathBuf::from(if cfg!(windows) { "D:\\Data" } else { "/data" });
+    assert!(in_synced(&r, &[r.join("OneDrive")]));
+    assert!(!in_synced(&r.join("Other"), &[r.join("OneDrive")]));
+}
+
+#[test]
+fn commands_come_from_the_built_in_rules() {
+    let (p, a) = crate::rules::known_command("npm_cache").expect("npm cache rule");
+    assert_eq!((p, a), ("npm", &["cache", "clean", "--force"][..]));
+    assert!(crate::rules::known_command("not_a_rule").is_none());
+}
+
+// ------------------------------------------------- Windows folder & Explorer
+
+#[test]
+fn windows_folder_is_guarded_from_scan_suggestions() {
+    use crate::protect::{guarded_in, software_roots_from, Guarded};
+    let win = std::path::PathBuf::from(if cfg!(windows) { "C:\\Windows" } else { "/c/Windows" });
+    let roots = software_roots_from(|var| (var == "SystemRoot").then(|| win.clone()));
+    for inside in ["servicing", "System32", "Installer", "SystemApps", "WinSxS"] {
+        assert_eq!(guarded_in(&win.join(inside).join("x.dll"), &roots), Some(Guarded::Windows), "{inside}");
+    }
+    assert_eq!(guarded_in(&win.with_file_name("Windows Backup").join("x.iso"), &roots), None);
+}
+
+#[test]
+fn windows_files_never_show_as_duplicates_or_stale() {
+    let t = fixture();
+    let r = t.path();
+    let win = r.join("Windows");
+    write(&win.join("System32/msedge.dll"), 6000, 9);
+    write(&win.join("WinSxS/pkg/msedge.dll"), 6000, 9);
+    write(&win.join("Installer/old.msi"), 4000, 3);
+    age(&win.join("Installer/old.msi"), 800);
+    let (so, mut sg) = small_opts();
+    sg.guarded_dirs = crate::protect::software_roots_from(|var| (var == "SystemRoot").then(|| win.clone())).into_iter().map(|(p, _)| p).collect();
+    let rep = suggest(&scan(r, &so, &Progress::default()), &sg);
+    assert!(rep.duplicates.iter().all(|g| g.paths.iter().all(|p| !p.starts_with(&win))), "{:?}", rep.duplicates);
+    assert!(rep.suggestions.iter().all(|x| x.id != "stale"));
+    assert_eq!(rep.duplicates.len(), 1, "the real pair is still found");
+}
+
+#[test]
+fn explorer_select_quotes_only_the_path() {
+    use crate::actions::explorer_select_arg;
+    // Explorer opens its default folder when the whole argument is quoted
+    // ("/select,C:\Users\Sai M\x"), which is what `Command::arg` does with a space.
+    assert_eq!(explorer_select_arg("C:\\Users\\Sai M\\old\\a, b.zip"), "/select,\"C:\\Users\\Sai M\\old\\a, b.zip\"");
+    assert_eq!(explorer_select_arg("C:/Users/x/a.zip"), "/select,\"C:\\Users\\x\\a.zip\"");
+}
+
+#[test]
+fn recovery_rewrites_history_and_matches_the_disk() {
+    for damage in ["corrupt", "missing"] {
+        let t = fixture();
+        let purged = t.path().join("art/scene.blend1");
+        let kept = t.path().join("media/other.mp4");
+        let mut tr = trash_in(&t);
+        tr.quarantine("kept", &[(kept.clone(), 2500)], false);
+        let id = tr.quarantine("purged", &[(purged, 1200)], false).batch_id.unwrap();
+        tr.purge(&id).unwrap(); // the .bak still says this one is in the trash
+        drop(tr);
+        match damage {
+            "corrupt" => fs::write(history_file(&t), b"xx{").unwrap(),
+            _ => fs::remove_file(history_file(&t)).unwrap(),
+        }
+
+        let mut tr = trash_in(&t);
+        assert!(tr.needs_recovery());
+        tr.recover_from_manifests(&[]);
+        assert_eq!(tr.history().batches.len(), 2);
+        assert_eq!(tr.bytes_in_trash(), 2500, "{damage}: only what is really in the trash counts");
+        drop(tr);
+        // written back straight away, not at the next cleanup
+        let saved: crate::trash::History = serde_json::from_slice(&fs::read(history_file(&t)).expect("history.json written back")).unwrap();
+        assert_eq!(saved.batches.len(), 2);
+        let mut tr = trash_in(&t);
+        assert!(!tr.needs_recovery() && tr.notice().is_none());
+        assert_eq!(tr.bytes_in_trash(), 2500);
+        let first = tr.history().batches[0].id.clone();
+        assert_eq!(tr.restore(&first).unwrap().done, 1);
+        assert!(kept.exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn recovery_leaves_items_on_an_unplugged_drive_alone() {
+    let Some(drive) = ('D'..='Z').rev().map(|c| format!("{c}:\\")).find(|d| !Path::new(d).exists()) else { return };
+    let t = tmp();
+    let batch = serde_json::json!({ "batches": [{ "id": "1-a", "created": 1, "label": "x", "kind": "quarantine",
+        "entries": [{ "original": format!("{drive}a.bin"), "stored": format!("{drive}.sift-trash\\1-a\\0\\a.bin"), "bytes": 10, "state": "in_trash" }] }] });
+    fs::create_dir_all(t.path().join("state")).unwrap();
+    fs::write(history_file(&t).with_extension("json.bak"), serde_json::to_vec(&batch).unwrap()).unwrap();
+    let mut tr = trash_in(&t);
+    tr.recover_from_manifests(&[]);
+    assert_eq!(tr.bytes_in_trash(), 10, "can't be checked, so not written off");
 }

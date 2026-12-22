@@ -42,6 +42,14 @@ pub fn run_command(program: &str, args: &[String]) -> (Option<i32>, String) {
     }
 }
 
+/// Explorer's `/select` argument for `path`, quoted the way Explorer parses it:
+/// only the path, not the switch. Pass it with `raw_arg`, never `arg`: for a
+/// path with a space `arg` quotes the whole thing (`"/select,C:\Users\Sai M\x"`)
+/// and Explorer then ignores it and opens its default folder.
+pub fn explorer_select_arg(path: &str) -> String {
+    format!("/select,\"{}\"", path.replace('/', "\\"))
+}
+
 /// Open a Windows Settings page such as `ms-settings:storagesense`.
 pub fn open_settings(uri: &str) -> Result<(), String> {
     if !uri.starts_with("ms-settings:") {

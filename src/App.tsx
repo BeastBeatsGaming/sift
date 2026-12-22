@@ -55,6 +55,8 @@ export default function App() {
   const [admin, setAdmin] = useState(false);
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [update, setUpdate] = useState<Release | null>(null);
+  /** Outcome of the last update check: About must not say "up to date" when it never found out. */
+  const [updateCheck, setUpdateCheck] = useState<"pending" | "ok" | "failed">("pending");
 
   function showResults(s: Summary, sg: Suggestion[]) {
     scanId.current++;
@@ -128,9 +130,11 @@ export default function App() {
     try {
       const rel = await checkForUpdate(current, manual);
       setUpdate(rel);
+      setUpdateCheck("ok");
       if (rel && (manual || !updateSeen(rel.version))) showUpdate(rel, current);
       else if (manual) fb.toast({ text: `You're on the latest version (${current})` });
     } catch (e) {
+      setUpdateCheck("failed");
       if (manual) fb.toast({ text: "Couldn't check for updates", detail: [String(e)], tone: "warn" });
     }
   }
@@ -339,6 +343,7 @@ export default function App() {
               hasPalette={palette !== null}
               info={info}
               update={update}
+              updateCheck={updateCheck}
               onCheckUpdate={() => info && checkUpdate(info.version, true)}
             />
           </div>

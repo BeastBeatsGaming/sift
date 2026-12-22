@@ -11,7 +11,7 @@ Disk analyzer and cleanup tool for Windows. Find out what's eating your drive, c
 
 **Updating:** Sift checks GitHub for new releases and shows an **UPDATE TO vX.Y.Z** flag in the top bar when one is out. Download the new installer and run it over the old one; settings, history and `.sift-trash` are kept.
 
-Requires Windows 10 or 11 (64-bit).
+Requires Windows 11 (64-bit).
 
 ## What it does
 - **Overview** — drive usage at a glance, plus how much Sift has freed for you over time.

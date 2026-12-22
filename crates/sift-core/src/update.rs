@@ -12,7 +12,7 @@ fn names_eq(a: &str, b: &str) -> bool {
 
 fn under(p: &Path, root: &Path) -> bool {
     let (p, r) = (p.to_string_lossy(), root.to_string_lossy());
-    let (p, r) = if cfg!(windows) { (p.to_lowercase(), r.to_lowercase()) } else { (p.into_owned(), r.into_owned()) };
+    let (p, r) = if cfg!(windows) { (p.to_lowercase().replace('/', "\\"), r.to_lowercase().replace('/', "\\")) } else { (p.into_owned(), r.into_owned()) };
     let r = r.trim_end_matches(['\\', '/']);
     p == r || p.starts_with(&format!("{r}\\")) || p.starts_with(&format!("{r}/"))
 }

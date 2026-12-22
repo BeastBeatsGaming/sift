@@ -104,6 +104,16 @@ pub enum KnownAction {
     Manual,
 }
 
+/// The command a known-location suggestion runs, straight from the rules
+/// built into this binary. Callers run this rather than a command read back
+/// from a saved scan, which may be older than the rules or edited by hand.
+pub fn known_command(id: &str) -> Option<(&'static str, &'static [&'static str])> {
+    KNOWN_LOCATIONS.iter().find(|l| l.id == id).and_then(|l| match l.action {
+        KnownAction::Command(p, a) => Some((p, a)),
+        _ => None,
+    })
+}
+
 #[cfg(windows)]
 pub const KNOWN_LOCATIONS: &[KnownLocation] = &[
     KnownLocation { id: "user_temp", label: "User temp files", paths: &["%TEMP%"], safety: Safety::Safe, how: "Temp files apps forgot to clean. Files in use are skipped.", action: KnownAction::Quarantine },

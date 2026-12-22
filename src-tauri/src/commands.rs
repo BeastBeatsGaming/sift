@@ -371,7 +371,10 @@ pub fn reveal(path: String) -> Result<(), String> {
         return Err("That path no longer exists".into());
     }
     #[cfg(windows)]
-    let r = std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn();
+    let r = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer").raw_arg(actions::explorer_select_arg(&path)).spawn()
+    };
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg("-R").arg(&path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]

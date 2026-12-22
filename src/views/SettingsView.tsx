@@ -44,7 +44,17 @@ const SHORTCUTS: [string, string][] = [
   ["Right-click", "File / folder actions"],
 ];
 
-function About({ info, update, onCheckUpdate }: { info: AppInfo | null; update: Release | null; onCheckUpdate: () => void }) {
+function About({
+  info,
+  update,
+  updateCheck,
+  onCheckUpdate,
+}: {
+  info: AppInfo | null;
+  update: Release | null;
+  updateCheck: "pending" | "ok" | "failed";
+  onCheckUpdate: () => void;
+}) {
   const fb = useFeedback();
   const open = (url: string) => api.openUrl(url).catch((e) => fb.toast({ text: String(e), tone: "warn" }));
   return (
@@ -56,7 +66,15 @@ function About({ info, update, onCheckUpdate }: { info: AppInfo | null; update: 
             <span className="about-name">
               Sift <span className="mono">{info?.version ?? ""}</span>
             </span>
-            {update ? <span className="about-pill pill-update">v{update.version} available</span> : <span className="about-pill">Up to date</span>}
+            {update ? (
+              <span className="about-pill pill-update">v{update.version} available</span>
+            ) : updateCheck === "ok" ? (
+              <span className="about-pill">Up to date</span>
+            ) : updateCheck === "failed" ? (
+              <span className="about-pill pill-failed" title="Sift couldn't reach GitHub. Use Check for updates to try again.">
+                Couldn't check
+              </span>
+            ) : null}
           </div>
           {update ? (
             <button className="btn btn-sm" onClick={() => open(update.url)}>
@@ -129,6 +147,7 @@ export function SettingsView({
   hasPalette,
   info,
   update,
+  updateCheck,
   onCheckUpdate,
 }: {
   settings: Settings;
@@ -136,6 +155,7 @@ export function SettingsView({
   hasPalette: boolean;
   info: AppInfo | null;
   update: Release | null;
+  updateCheck: "pending" | "ok" | "failed";
   onCheckUpdate: () => void;
 }) {
   const fb = useFeedback();
@@ -270,7 +290,7 @@ export function SettingsView({
         </div>
       </section>
 
-      <About info={info} update={update} onCheckUpdate={onCheckUpdate} />
+      <About info={info} update={update} updateCheck={updateCheck} onCheckUpdate={onCheckUpdate} />
 
       <div className="settings-actions">
         <button className="btn btn-ghost" disabled={!dirty} onClick={() => setS(settings)}>

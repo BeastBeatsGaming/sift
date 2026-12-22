@@ -74,6 +74,7 @@ pub fn check_movable(path: &Path) -> Result<(), String> {
 /// Why a path is off-limits to scan-derived suggestions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Guarded {
+    Windows,
     ProgramFiles,
     AppData,
     GameLibrary,
@@ -82,6 +83,7 @@ pub enum Guarded {
 impl Guarded {
     pub fn reason(self) -> &'static str {
         match self {
+            Guarded::Windows => "Part of Windows — it keeps several copies of its own files on purpose",
             Guarded::ProgramFiles => "Part of an installed program — moving it would break the program",
             Guarded::AppData => "Inside AppData, where programs keep their data (WSL, Docker, saves) — not a safe thing to suggest",
             Guarded::GameLibrary => "Part of an installed game — moving it would break the game",
@@ -89,16 +91,26 @@ impl Guarded {
     }
 }
 
-/// Folders (from the environment) that hold installed software or app data.
+/// Folders (from the environment) that hold Windows, installed software or app data.
 pub fn software_roots() -> Vec<(PathBuf, Guarded)> {
+    software_roots_from(env_path)
+}
+
+/// `software_roots` with the variable lookup passed in, so tests can fake it.
+pub fn software_roots_from(env: impl Fn(&str) -> Option<PathBuf>) -> Vec<(PathBuf, Guarded)> {
     let mut v = Vec::new();
+    // System32, WinSxS, servicing, Installer… hold many identical files
+    // (often hard links to one copy); none of them are the user's to clear.
+    if let Some(p) = env("SystemRoot") {
+        v.push((p, Guarded::Windows));
+    }
     for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"] {
-        if let Some(p) = env_path(var) {
+        if let Some(p) = env(var) {
             v.push((p, Guarded::ProgramFiles));
         }
     }
     for var in ["APPDATA", "LOCALAPPDATA"] {
-        if let Some(p) = env_path(var) {
+        if let Some(p) = env(var) {
             v.push((p, Guarded::AppData));
         }
     }
@@ -156,8 +168,10 @@ pub fn onedrive_roots() -> Vec<PathBuf> {
     v
 }
 
+/// `path` is inside a OneDrive folder, or is a folder that contains one
+/// (moving it would take the whole synced tree with it).
 pub fn in_synced(path: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|r| is_ancestor_or_same(r, path))
+    roots.iter().any(|r| is_ancestor_or_same(r, path) || is_ancestor_or_same(path, r))
 }
 
 /// Shown when a synced file is skipped.

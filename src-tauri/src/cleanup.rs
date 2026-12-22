@@ -141,8 +141,11 @@ pub async fn clean_suggestion(app: AppHandle, id: String, paths: Option<Vec<Stri
                 changed(&app);
                 Ok(CleanResult::from_outcome("quarantine", out))
             }
-            Action::Command { program, args } => {
-                let (exit_code, output) = actions::run_command(program, args);
+            Action::Command { .. } => {
+                // run the command from this build's rules, never the one stored in a (possibly old or edited) saved scan
+                let (program, args) = sift_core::rules::known_command(&id).ok_or("Sift doesn't know this command any more. Rescan and try again.")?;
+                let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                let (exit_code, output) = actions::run_command(program, &args);
                 forget(&app, &[], &[id.as_str()]);
                 let after = {
                     let state = app.state::<AppState>();
@@ -150,7 +153,7 @@ pub async fn clean_suggestion(app: AppHandle, id: String, paths: Option<Vec<Stri
                     g.as_ref().and_then(|l| l.report.suggestions.iter().find(|s| s.id == id).map(|s| s.bytes)).unwrap_or(0)
                 };
                 let freed = sugg.bytes.saturating_sub(after);
-                let batch_id = with_trash(&app, |t| t.record_command(&label, program, args, exit_code, output.clone(), freed))?;
+                let batch_id = with_trash(&app, |t| t.record_command(&label, program, &args, exit_code, output.clone(), freed))?;
                 changed(&app);
                 Ok(CleanResult { kind: "command", batch_id: Some(batch_id), done: 1, bytes: freed, exit_code, output: Some(output), ..Default::default() })
             }
