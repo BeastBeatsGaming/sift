@@ -18,6 +18,8 @@ export interface Suggestion {
   safety: Safety;
   how: string;
   action: Action;
+  /** Can't be undone from Sift (command, Windows Settings, emptying a bin). */
+  permanent: boolean;
   items: Located[];
   item_count: number;
 }
@@ -28,6 +30,8 @@ export interface ScanStats { files: number; dirs: number; errors: number; cloud_
 
 export interface Summary {
   root_path: string;
+  /** Unix seconds; an old value means the saved last scan was loaded. */
+  scanned_at: number;
   total: number;
   stats: ScanStats;
   categories: [string, number][];
@@ -36,7 +40,15 @@ export interface Summary {
   duplicate_groups: number;
 }
 
-export interface ChildView {
+/** What may be done with a path. */
+export interface PathGuard {
+  /** Can't be moved, and why (Windows, Program Files, the profile folder). */
+  protected: string | null;
+  /** Can be moved, but show this warning first (app data, installed games). */
+  caution: string | null;
+}
+
+export interface ChildView extends PathGuard {
   index: number;
   name: string;
   size: number;
@@ -57,7 +69,7 @@ export interface DirView {
   child_count: number;
 }
 
-export interface FileEntry { path: string; size: number; modified: number }
+export interface FileEntry extends PathGuard { path: string; size: number; modified: number }
 export interface DuplicateGroup { size: number; wasted: number; paths: string[]; modified: number[] }
 
 export interface ScanProgress { files: number; dirs: number; bytes: number; current: string; phase: "scanning" | "analyzing" }
@@ -75,7 +87,7 @@ export interface CleanResult {
   output: string | null;
 }
 
-export type EntryState = "in_trash" | "restored" | "purged";
+export type EntryState = "pending" | "in_trash" | "restored" | "purged";
 
 export interface BatchView {
   id: string;
@@ -85,7 +97,7 @@ export interface BatchView {
   in_trash: number;
   total: number;
   entry_count: number;
-  /** Space this cleanup took off the drive (not counting restored items). */
+  /** Space this cleanup gave back. Items still in the trash don't count. */
   freed: number;
   restored: number;
   purged: number;
@@ -95,7 +107,17 @@ export interface BatchView {
   output: string | null;
 }
 
-export interface HistoryView { in_trash: number; auto_purge_days: number; batches: BatchView[]; freed: { created: number; freed: number }[] }
+export interface HistoryView {
+  in_trash: number;
+  auto_purge_days: number;
+  batches: BatchView[];
+  /** Each time space came back: the trash was emptied, or a command ran. */
+  freed: { at: number; freed: number }[];
+  /** Cleanups ever run, not counting fully restored ones. */
+  cleanups: number;
+  /** A repaired history or a settled interrupted cleanup; shown until dismissed. */
+  notice: string | null;
+}
 
 export interface Settings {
   auto_purge_days: number;
@@ -125,6 +147,10 @@ export interface BackgroundStatus {
 
 export type Palette = Record<string, string>;
 
+export interface AppInfo { version: string; os: string; repo: string; log_path: string | null }
+
+export interface SearchHit extends PathGuard { path: string; size: number; is_dir: boolean; index_path: number[] | null }
+
 export const api = {
   listDrives: () => invoke<Drive[]>("list_drives"),
   startScan: (path: string) => invoke<void>("start_scan", { path }),
@@ -137,19 +163,28 @@ export const api = {
   reveal: (path: string) => invoke<void>("reveal", { path }),
   cleanSuggestion: (id: string, paths: string[] | null) => invoke<CleanResult>("clean_suggestion", { id, paths }),
   cleanDuplicates: (picks: { keep: string; remove: string[] }[]) => invoke<CleanResult>("clean_duplicates", { picks }),
-  quarantinePaths: (paths: string[], label: string) => invoke<CleanResult>("quarantine_paths", { paths, label }),
+  quarantinePaths: (paths: string[], label: string, allowSynced = false) => invoke<CleanResult>("quarantine_paths", { paths, label, allowSynced }),
+  /** Which of these paths OneDrive syncs (moving them deletes them from the cloud too). */
+  syncedAmong: (paths: string[]) => invoke<string[]>("synced_among", { paths }),
   history: () => invoke<HistoryView>("get_history"),
+  dismissHistoryNotice: () => invoke<void>("dismiss_history_notice"),
   restoreBatch: (id: string) => invoke<CleanResult>("restore_batch", { id }),
   purgeBatch: (id: string) => invoke<CleanResult>("purge_batch", { id }),
   emptyTrash: () => invoke<CleanResult>("empty_trash"),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   ignorePath: (path: string) => invoke<void>("ignore_path", { path }),
+  unignorePath: (path: string) => invoke<void>("unignore_path", { path }),
   isAdmin: () => invoke<boolean>("is_admin"),
   relaunchAsAdmin: () => invoke<void>("relaunch_as_admin"),
   backgroundStatus: () => invoke<BackgroundStatus>("get_background_status"),
   runBackgroundScan: () => invoke<void>("run_background_scan_now"),
   palette: () => invoke<Palette | null>("get_palette"),
+  search: (query: string, limit = 200) => invoke<SearchHit[]>("search", { query, limit }),
+  appInfo: () => invoke<AppInfo>("get_app_info"),
+  diagnostics: () => invoke<string>("get_diagnostics"),
+  logUi: (level: "warn" | "error", message: string) => invoke<void>("log_ui", { level, message }),
+  openUrl: (url: string) => invoke<void>("open_url", { url }),
 };
 
 export function onThemeChanged(h: (p: Palette | null) => void): Promise<UnlistenFn> {

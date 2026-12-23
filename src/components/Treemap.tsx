@@ -76,7 +76,7 @@ export function Treemap({ items }: { items: TreemapItem[] }) {
   const total = visible.reduce((a, b) => a + b.size, 0);
 
   return (
-    <div className="treemap" ref={ref}>
+    <div className="treemap" ref={ref} role="group" aria-label="Folder sizes. The same folders are listed below.">
       {rects.map((r, idx) => {
         const it = visible[idx];
         if (r.w < 2 || r.h < 2) return null;
@@ -96,7 +96,10 @@ export function Treemap({ items }: { items: TreemapItem[] }) {
             }}
             onClick={it.onClick}
             disabled={!it.onClick}
-            title={`${it.label} — ${bytes(it.size)}`}
+            // the list below has the same folders, so Tab goes straight there
+            tabIndex={-1}
+            title={`${it.label}, ${bytes(it.size)}`}
+            aria-label={big ? undefined : `${it.label}, ${bytes(it.size)}`}
           >
             {big && (
               <span className="tm-label">

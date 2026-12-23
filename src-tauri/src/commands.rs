@@ -18,6 +18,9 @@ pub struct Loaded {
     pub scan: ScanResult,
     pub report: Report,
     pub disk: Option<(u64, u64)>, // (total, free)
+    /// The report as it was just before the last "never suggest this", so Undo
+    /// can bring the rows back without a rescan. Dropped once anything moves.
+    pub undo_ignore: Option<(String, Report)>,
 }
 
 #[derive(Default)]
@@ -54,6 +57,11 @@ fn disks() -> Vec<DriveInfo> {
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out.dedup_by(|a, b| a.path == b.path);
     out
+}
+
+/// Mount points of every drive, for finding the `.sift-trash` folders.
+pub fn drive_roots() -> Vec<PathBuf> {
+    disks().into_iter().map(|d| PathBuf::from(d.path)).collect()
 }
 
 #[tauri::command]
@@ -108,6 +116,7 @@ pub fn start_scan(app: AppHandle, state: State<'_, AppState>, path: String) -> R
         p
     };
 
+    crate::diag::info(format!("scan start · {path}"));
     thread::spawn(move || {
         let done = Arc::new(AtomicBool::new(false));
         let ticker = {
@@ -128,20 +137,98 @@ pub fn start_scan(app: AppHandle, state: State<'_, AppState>, path: String) -> R
         if progress.is_cancelled() {
             *state.running.lock().unwrap() = None;
             let _ = app.emit("scan://cancelled", ());
+            crate::diag::info("scan cancelled");
             return;
         }
 
         let _ = app.emit("scan://progress", snapshot(&progress, "analyzing"));
         let report = suggest(&scan, &crate::settings::current(&app).suggest_options());
         let disk = disk_for(&root);
-        *state.data.write().unwrap() = Some(Loaded { scan, report, disk });
+        let st = &scan.stats;
+        crate::diag::info(format!(
+            "scan done · {} · {} files, {} folders, {} errors · {} ms · {} suggestions",
+            root.display(),
+            st.files,
+            st.dirs,
+            st.errors,
+            st.elapsed_ms,
+            report.suggestions.len()
+        ));
+        *state.data.write().unwrap() = Some(Loaded { scan, report, disk, undo_ignore: None });
         *state.running.lock().unwrap() = None;
         let _ = app.emit("scan://done", ());
+        persist(&app);
     });
     Ok(())
 }
 
 use tauri::Manager;
+
+// ------------------------------------------------------------- last scan
+
+fn snapshot_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_local_data_dir().ok().map(|d| d.join("last-scan.json"))
+}
+
+static SAVING: AtomicBool = AtomicBool::new(false);
+static SAVE_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// Save the loaded scan in the background (after a scan and after every
+/// change), so the next launch opens straight to it. Calls that arrive while
+/// a save is running are folded into one more save.
+pub fn persist(app: &AppHandle) {
+    if SAVING.swap(true, Relaxed) {
+        SAVE_AGAIN.store(true, Relaxed);
+        return;
+    }
+    let app = app.clone();
+    thread::spawn(move || {
+        loop {
+            SAVE_AGAIN.store(false, Relaxed);
+            if let Some(path) = snapshot_path(&app) {
+                let state = app.state::<AppState>();
+                let g = state.data.read().unwrap();
+                if let Some(l) = g.as_ref() {
+                    if let Err(e) = sift_core::snapshot::save(&path, &l.scan, &l.report) {
+                        crate::diag::warn(format!("couldn't save last scan · {e}"));
+                    }
+                }
+            }
+            if !SAVE_AGAIN.load(Relaxed) {
+                break;
+            }
+        }
+        SAVING.store(false, Relaxed);
+    });
+}
+
+/// Load the saved scan on start, unless a scan has already started or
+/// something else (a background scan) got there first.
+pub fn restore_last(app: &AppHandle) {
+    let app = app.clone();
+    thread::spawn(move || {
+        let Some(path) = snapshot_path(&app) else { return };
+        let started = std::time::Instant::now();
+        let Some((scan, report)) = sift_core::snapshot::load(&path) else { return };
+        if !scan.root_path.is_dir() {
+            return;
+        }
+        let state = app.state::<AppState>();
+        if state.running.lock().unwrap().is_some() {
+            return;
+        }
+        {
+            let mut g = state.data.write().unwrap();
+            if g.is_some() {
+                return;
+            }
+            let disk = disk_for(&scan.root_path);
+            crate::diag::info(format!("restored last scan · {} · {} ms", scan.root_path.display(), started.elapsed().as_millis()));
+            *g = Some(Loaded { scan, report, disk, undo_ignore: None });
+        }
+        let _ = app.emit("scan://done", ());
+    });
+}
 
 #[tauri::command]
 pub fn cancel_scan(state: State<'_, AppState>) {
@@ -155,6 +242,8 @@ pub fn cancel_scan(state: State<'_, AppState>) {
 #[derive(Serialize)]
 pub struct Summary {
     root_path: PathBuf,
+    /// Unix seconds; older results come from the saved last scan.
+    scanned_at: i64,
     total: u64,
     stats: ScanStats,
     categories: Vec<(String, u64)>,
@@ -169,6 +258,7 @@ pub fn get_summary(state: State<'_, AppState>) -> Result<Summary, String> {
     let l = g.as_ref().ok_or("No scan yet")?;
     Ok(Summary {
         root_path: l.scan.root_path.clone(),
+        scanned_at: l.scan.scanned_at,
         total: l.scan.root.size,
         stats: l.scan.stats.clone(),
         categories: l.scan.categories.clone(),
@@ -201,6 +291,19 @@ pub fn get_suggestions(state: State<'_, AppState>) -> Result<Vec<SuggestionView>
         .collect())
 }
 
+/// What the UI may offer for a path.
+#[derive(Serialize)]
+pub struct PathGuard {
+    /// Set when the path can't be moved: why.
+    protected: Option<String>,
+    /// Movable, but worth a warning first.
+    caution: Option<&'static str>,
+}
+
+fn guard_of(path: &Path, roots: &[(PathBuf, protect::Guarded)]) -> PathGuard {
+    PathGuard { protected: protect::protected_reason_in(path, roots), caution: protect::caution_in(path, roots) }
+}
+
 #[derive(Serialize)]
 pub struct ChildView {
     index: u32,
@@ -210,6 +313,8 @@ pub struct ChildView {
     regen_rule: Option<&'static str>,
     has_children: bool,
     denied: bool,
+    #[serde(flatten)]
+    guard: PathGuard,
 }
 
 #[derive(Serialize)]
@@ -237,8 +342,8 @@ pub fn get_dir(state: State<'_, AppState>, path: Vec<u32>) -> Result<DirView, St
         full.push(&node.name);
         crumbs.push(node.name.clone());
     }
+    let roots = protect::software_roots();
     Ok(DirView {
-        full_path: full,
         crumbs,
         size: node.size,
         own_bytes: node.own_bytes,
@@ -258,16 +363,27 @@ pub fn get_dir(state: State<'_, AppState>, path: Vec<u32>) -> Result<DirView, St
                 regen_rule: c.regen_rule,
                 has_children: !c.children.is_empty(),
                 denied: c.denied,
+                guard: guard_of(&full.join(&c.name), &roots),
             })
             .collect(),
+        full_path: full,
     })
 }
 
+#[derive(Serialize)]
+pub struct BigFileView {
+    #[serde(flatten)]
+    file: FileEntry,
+    #[serde(flatten)]
+    guard: PathGuard,
+}
+
 #[tauri::command]
-pub fn get_big_files(state: State<'_, AppState>, limit: usize) -> Result<Vec<FileEntry>, String> {
+pub fn get_big_files(state: State<'_, AppState>, limit: usize) -> Result<Vec<BigFileView>, String> {
     let g = state.data.read().unwrap();
     let l = g.as_ref().ok_or("No scan yet")?;
-    Ok(l.scan.big_files.iter().take(limit).cloned().collect())
+    let roots = protect::software_roots();
+    Ok(l.scan.big_files.iter().take(limit).map(|f| BigFileView { guard: guard_of(&f.path, &roots), file: f.clone() }).collect())
 }
 
 #[tauri::command]
@@ -284,10 +400,69 @@ pub fn reveal(path: String) -> Result<(), String> {
         return Err("That path no longer exists".into());
     }
     #[cfg(windows)]
-    let r = std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn();
+    let r = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer").raw_arg(actions::explorer_select_arg(&path)).spawn()
+    };
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg("-R").arg(&path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let r = std::process::Command::new("xdg-open").arg(p.parent().unwrap_or(p)).spawn();
     r.map(|_| ()).map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------------------------ search
+
+#[derive(Serialize)]
+pub struct SearchHit {
+    path: PathBuf,
+    size: u64,
+    is_dir: bool,
+    /// For folders: child indices for `get_dir`.
+    index_path: Option<Vec<u32>>,
+}
+
+#[derive(Serialize)]
+pub struct SearchView {
+    #[serde(flatten)]
+    hit: SearchHit,
+    #[serde(flatten)]
+    guard: PathGuard,
+}
+
+fn search_dirs(node: &DirNode, path: &mut PathBuf, idx: &mut Vec<u32>, q: &str, out: &mut Vec<SearchHit>) {
+    for (i, c) in node.children.iter().enumerate() {
+        path.push(&c.name);
+        idx.push(i as u32);
+        if c.name.to_lowercase().contains(q) {
+            out.push(SearchHit { path: path.clone(), size: c.size, is_dir: true, index_path: Some(idx.clone()) });
+        }
+        search_dirs(c, path, idx, q, out);
+        idx.pop();
+        path.pop();
+    }
+}
+
+/// Folders anywhere in the scan, and large files, whose name contains `query`.
+/// Largest first. Small files aren't kept per file, so they can't be found.
+#[tauri::command]
+pub fn search(state: State<'_, AppState>, query: String, limit: usize) -> Result<Vec<SearchView>, String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let g = state.data.read().unwrap();
+    let l = g.as_ref().ok_or("No scan yet")?;
+    let mut out = Vec::new();
+    search_dirs(&l.scan.root, &mut l.scan.root_path.clone(), &mut Vec::new(), &q, &mut out);
+    for f in &l.scan.big_files {
+        let name = f.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if name.contains(&q) {
+            out.push(SearchHit { path: f.path.clone(), size: f.size, is_dir: false, index_path: None });
+        }
+    }
+    out.sort_unstable_by(|a, b| b.size.cmp(&a.size));
+    out.truncate(limit.min(500));
+    let roots = protect::software_roots();
+    Ok(out.into_iter().map(|hit| SearchView { guard: guard_of(&hit.path, &roots), hit }).collect())
 }

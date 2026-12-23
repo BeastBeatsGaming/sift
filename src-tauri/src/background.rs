@@ -200,13 +200,15 @@ pub fn run(app: &AppHandle, manual: bool) {
         let mut g = state.data.write().unwrap();
         if g.is_none() {
             let disk = disk_for(&root);
-            *g = Some(Loaded { scan, report, disk });
+            *g = Some(Loaded { scan, report, disk, undo_ignore: None });
             stored = true;
         }
     }
     if stored {
         let _ = app.emit("scan://done", ());
+        crate::commands::persist(app);
     }
+    crate::diag::info(format!("background scan · {root_s} · {} safe · notify={over}", human(safe)));
 
     save_status(&Status { last_run: now(), last_root: root_s.clone(), last_safe: safe, last_notified: over });
     if let Some(t) = app.tray_by_id(TRAY_ID) {

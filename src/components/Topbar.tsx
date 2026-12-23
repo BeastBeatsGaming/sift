@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Logo } from "./Logo";
 
@@ -38,6 +38,15 @@ export function Topbar<K extends string>({
     return () => window.removeEventListener("resize", measure);
   }, [tab, tabs?.length]);
 
+  const [max, setMax] = useState(false);
+  useEffect(() => {
+    if (!windowControls) return;
+    const read = () => win().isMaximized().then(setMax).catch(() => {});
+    read();
+    const off = win().onResized(read);
+    return () => void off.then((f) => f());
+  }, [windowControls]);
+
   const drag = windowControls ? { "data-tauri-drag-region": true } : {};
 
   return (
@@ -47,9 +56,16 @@ export function Topbar<K extends string>({
         <span className="brand-word">SIFT</span>
       </span>
       {tabs && (
-        <nav className="tabs">
-          {tabs.map((t) => (
-            <button key={t.key} ref={(el) => void (refs.current[t.key] = el)} className={`tab ${tab === t.key ? "on" : ""}`} onClick={() => onTab(t.key)}>
+        <nav className="tabs" aria-label="Views">
+          {tabs.map((t, i) => (
+            <button
+              key={t.key}
+              ref={(el) => void (refs.current[t.key] = el)}
+              className={`tab ${tab === t.key ? "on" : ""}`}
+              aria-current={tab === t.key ? "page" : undefined}
+              title={`Ctrl+${i + 1}`}
+              onClick={() => onTab(t.key)}
+            >
               {t.label}
               {t.count ? <span className="tab-count">{t.count}</span> : null}
             </button>
@@ -64,8 +80,10 @@ export function Topbar<K extends string>({
           <button className="win-btn" onClick={() => win().minimize()} aria-label="Minimize">
             <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" /></svg>
           </button>
-          <button className="win-btn" onClick={() => win().toggleMaximize()} aria-label="Maximize">
-            <svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" /></svg>
+          <button className="win-btn" onClick={() => win().toggleMaximize()} aria-label={max ? "Restore" : "Maximize"}>
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" aria-hidden>
+              {max ? <path d="M1.5 3.5h5v5h-5zM3.5 3.5v-2h5v5h-2" /> : <rect x="1.5" y="1.5" width="7" height="7" />}
+            </svg>
           </button>
           <button className="win-btn win-close" onClick={() => win().close()} aria-label="Close">
             <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" /></svg>
