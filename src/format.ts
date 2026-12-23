@@ -9,7 +9,33 @@ export function bytes(n: number, digits = 1): string {
   return i === 0 ? `${v} B` : `${v.toFixed(v >= 100 ? 0 : digits)} ${units[i]}`;
 }
 
-export const count = (n: number) => n.toLocaleString("en-IN");
+/** Grouped in the way Windows' regional format does it (WebView2's default locale). */
+export const count = (n: number) => n.toLocaleString();
+
+/** "1 item", "3 items". */
+export const plural = (n: number, one: string, many = one + "s") => `${count(n)} ${n === 1 ? one : many}`;
+
+const DATE_STYLES = {
+  /** 5 Dec 2026 */
+  day: { day: "numeric", month: "short", year: "numeric" },
+  /** 5 Dec, 6:11 pm */
+  dayTime: { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" },
+  /** Sat 5 Dec, 6:11 pm */
+  weekdayTime: { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" },
+} satisfies Record<string, Intl.DateTimeFormatOptions>;
+
+/** The one date formatter: system locale, three shapes. */
+export const formatDate = (unixSecs: number, style: keyof typeof DATE_STYLES) => new Date(unixSecs * 1000).toLocaleString(undefined, DATE_STYLES[style]);
+
+/** Elapsed seconds as m:ss (h:mm:ss past an hour). */
+export function clock(secs: number): string {
+  const s = Math.floor(secs);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return s < 3600 ? `${Math.floor(s / 60)}:${two(s % 60)}` : `${Math.floor(s / 3600)}:${two(Math.floor((s % 3600) / 60))}:${two(s % 60)}`;
+}
+
+/** Suggestion titles carry a count after a dash ("npm cache — 3 folders"). */
+export const shortTitle = (title: string) => title.split(" — ")[0];
 
 export const pct = (part: number, whole: number) => (whole > 0 ? (part / whole) * 100 : 0);
 

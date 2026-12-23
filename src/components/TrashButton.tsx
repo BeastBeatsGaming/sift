@@ -1,30 +1,44 @@
-import { useCallback, useState } from "react";
-import { api } from "../api";
-import { bytes, count } from "../format";
+import { createContext, useCallback, useContext, useState } from "react";
+import { api, type PathGuard } from "../api";
+import { bytes, count, plural } from "../format";
 import { useFeedback } from "./feedback";
 
-/** Confirm, then move paths to .sift-trash and report the result. */
+/** Days until the trash empties itself (0 = never), for the confirm dialogs. */
+export const AutoPurgeDays = createContext(14);
+
+/** The line every move-to-trash dialog ends with. */
+export function TrashNote() {
+  const days = useContext(AutoPurgeDays);
+  return (
+    <>
+      You can restore this from History. The space is freed when the trash is emptied{days > 0 ? `, which happens by itself after ${plural(days, "day")}` : ""}.
+    </>
+  );
+}
+
+/** Confirm, then move paths to the trash and report the result. */
 export function useTrash() {
   const fb = useFeedback();
   return useCallback(
-    async (paths: string[], size: number, label: string): Promise<boolean> => {
+    async (paths: string[], size: number, label: string, caution?: string | null): Promise<boolean> => {
       if (paths.length === 0) return false;
       const one = paths.length === 1;
       // OneDrive removes a file from the cloud when it's moved out of its folder
       const synced = await api.syncedAmong(paths).catch(() => [] as string[]);
+      const it = synced.length === 1 ? "it" : "them";
       const ok = await fb.confirm({
-        title: one ? "Move to .sift-trash?" : `Move ${count(paths.length)} items to .sift-trash?`,
+        title: one ? `Move ${label} to trash?` : `Move ${count(paths.length)} items to trash?`,
         body: (
           <>
             {one ? <p className="path wrap">{paths[0]}</p> : <p>{label}</p>}
             <p className="muted">
-              {bytes(size)} · You can undo this from History. The space is freed when the trash is emptied.
+              {bytes(size)}. <TrashNote />
             </p>
+            {caution && <p className="warn-text">{caution}</p>}
             {synced.length > 0 && (
               <p className="warn-text">
-                {synced.length === paths.length ? (one ? "This file is" : `All ${count(synced.length)} items are`) : `${count(synced.length)} of these are`} in
-                OneDrive. Moving {synced.length === 1 ? "it" : "them"} out deletes {synced.length === 1 ? "it" : "them"} from OneDrive too — on the web and
-                your other devices — until Undo puts {synced.length === 1 ? "it" : "them"} back, which uploads {synced.length === 1 ? "it" : "them"} again.
+                {synced.length === paths.length ? (one ? "This is" : `All ${count(synced.length)} items are`) : synced.length === 1 ? "One of these is" : `${count(synced.length)} of these are`} in
+                OneDrive. Moving {it} out also deletes {it} from OneDrive on the web and your other devices. Restoring puts {it} back and uploads {it} again.
               </p>
             )}
           </>
@@ -36,8 +50,8 @@ export function useTrash() {
       try {
         fb.report(await api.quarantinePaths(paths, label, synced.length > 0));
         return true;
-      } catch (err) {
-        fb.toast({ text: String(err), tone: "alert" });
+      } catch (e) {
+        fb.error(`Couldn't move ${one ? label : plural(paths.length, "item")}`, e);
         return false;
       }
     },
@@ -45,19 +59,30 @@ export function useTrash() {
   );
 }
 
-/** Small row button: move one path to .sift-trash after confirming. */
-export function TrashButton({ path, size, label }: { path: string; size: number; label: string }) {
+/** Small row button: move one path to the trash after confirming. Protected
+ *  paths get a lock in its place, so the gap explains itself. */
+export function TrashButton({ path, size, label, guard }: { path: string; size: number; label: string; guard: PathGuard }) {
   const trash = useTrash();
   const [busy, setBusy] = useState(false);
+  if (guard.protected) {
+    return (
+      <span className="icon-slot" role="img" aria-label={`${label} is locked. ${guard.protected}.`} title={`${guard.protected}.`}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="square" aria-hidden>
+          <path d="M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4" />
+        </svg>
+      </span>
+    );
+  }
   return (
     <button
       className="icon-btn trash-btn"
-      title="Move to .sift-trash"
+      title="Move to trash"
+      aria-label={`Move ${label} to trash`}
       disabled={busy}
       onClick={async (e) => {
         e.stopPropagation();
         setBusy(true);
-        await trash([path], size, label);
+        await trash([path], size, label, guard.caution);
         setBusy(false);
       }}
     >

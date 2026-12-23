@@ -200,7 +200,7 @@ pub fn run(app: &AppHandle, manual: bool) {
         let mut g = state.data.write().unwrap();
         if g.is_none() {
             let disk = disk_for(&root);
-            *g = Some(Loaded { scan, report, disk });
+            *g = Some(Loaded { scan, report, disk, undo_ignore: None });
             stored = true;
         }
     }

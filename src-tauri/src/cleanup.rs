@@ -75,6 +75,7 @@ fn forget(app: &AppHandle, moved: &[(PathBuf, u64)], remeasure: &[&str]) {
         }
         let paths: Vec<PathBuf> = moved.iter().map(|(p, _)| p.clone()).collect();
         l.report.forget(&paths, remeasure);
+        l.undo_ignore = None; // that copy still lists what just moved
         l.disk = disk_for(&l.scan.root_path);
     }
 }
@@ -180,7 +181,19 @@ pub async fn quarantine_paths(app: AppHandle, paths: Vec<String>, label: String,
             let roots = protect::onedrive_roots();
             paths.into_iter().partition(|p| !protect::in_synced(std::path::Path::new(p), &roots))
         };
-        let held: Vec<Skip> = held_back.into_iter().map(|p| Skip { path: PathBuf::from(p), reason: protect::SYNCED_REASON.into() }).collect();
+        let mut held: Vec<Skip> = held_back.into_iter().map(|p| Skip { path: PathBuf::from(p), reason: protect::SYNCED_REASON.into() }).collect();
+        // the UI doesn't offer these; refuse them here too
+        let software = protect::software_roots();
+        let paths: Vec<String> = paths
+            .into_iter()
+            .filter(|p| match protect::protected_reason_in(std::path::Path::new(p), &software) {
+                Some(reason) => {
+                    held.push(Skip { path: PathBuf::from(p), reason });
+                    false
+                }
+                None => true,
+            })
+            .collect();
         let targets: Vec<(PathBuf, u64)> = {
             let state = app.state::<AppState>();
             let g = state.data.read().unwrap();
@@ -297,8 +310,8 @@ pub struct BatchView {
     in_trash: u64,
     total: u64,
     entry_count: usize,
-    /// Space this cleanup took off the drive: everything not restored (still
-    /// in the trash or already purged), or what a command freed.
+    /// Space this cleanup gave back: what was deleted from the trash, or what a
+    /// command freed. Items still in the trash don't count.
     freed: u64,
     restored: usize,
     purged: usize,
@@ -311,7 +324,8 @@ pub struct BatchView {
 
 #[derive(Serialize)]
 pub struct FreedPoint {
-    created: i64,
+    /// When the space came back: the trash was emptied, or the command ran.
+    at: i64,
     freed: u64,
 }
 
@@ -320,18 +334,13 @@ pub struct HistoryView {
     in_trash: u64,
     auto_purge_days: i64,
     batches: Vec<BatchView>,
-    /// Every cleanup ever (not capped like `batches`), for the freed totals.
+    /// Every time space was freed (not capped like `batches`), for the totals.
     freed: Vec<FreedPoint>,
+    /// Cleanups ever run, not counting fully restored ones.
+    cleanups: usize,
     /// Something to tell the user: a damaged history that was repaired, an
     /// interrupted cleanup that was settled.
     notice: Option<String>,
-}
-
-fn freed_by(b: &Batch) -> u64 {
-    match &b.kind {
-        BatchKind::Quarantine { entries } => entries.iter().filter(|e| e.state != EntryState::Restored).map(|e| e.bytes).sum(),
-        BatchKind::Command { freed, .. } => *freed,
-    }
 }
 
 fn view(b: &Batch) -> BatchView {
@@ -344,7 +353,7 @@ fn view(b: &Batch) -> BatchView {
             in_trash: b.bytes_in_trash(),
             total: entries.iter().map(|e| e.bytes).sum(),
             entry_count: entries.len(),
-            freed: freed_by(b),
+            freed: b.bytes_freed(),
             restored: entries.iter().filter(|e| e.state == EntryState::Restored).count(),
             purged: entries.iter().filter(|e| e.state == EntryState::Purged).count(),
             entries: entries.iter().take(ENTRY_CAP).map(|e| EntryView { original: e.original.clone(), bytes: e.bytes, state: e.state }).collect(),
@@ -378,7 +387,8 @@ pub fn get_history(app: AppHandle) -> Result<HistoryView, String> {
         in_trash: t.bytes_in_trash(),
         auto_purge_days,
         batches: t.history().batches.iter().rev().take(200).map(view).collect(),
-        freed: t.history().batches.iter().map(|b| FreedPoint { created: b.created, freed: freed_by(b) }).filter(|p| p.freed > 0).collect(),
+        freed: t.history().batches.iter().flat_map(|b| b.freed_points()).map(|(at, freed)| FreedPoint { at, freed }).collect(),
+        cleanups: t.history().batches.iter().filter(|b| b.is_cleanup()).count(),
         notice: t.notice().map(str::to_owned),
     })
 }

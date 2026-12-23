@@ -40,7 +40,15 @@ export interface Summary {
   duplicate_groups: number;
 }
 
-export interface ChildView {
+/** What may be done with a path. */
+export interface PathGuard {
+  /** Can't be moved, and why (Windows, Program Files, the profile folder). */
+  protected: string | null;
+  /** Can be moved, but show this warning first (app data, installed games). */
+  caution: string | null;
+}
+
+export interface ChildView extends PathGuard {
   index: number;
   name: string;
   size: number;
@@ -61,7 +69,7 @@ export interface DirView {
   child_count: number;
 }
 
-export interface FileEntry { path: string; size: number; modified: number }
+export interface FileEntry extends PathGuard { path: string; size: number; modified: number }
 export interface DuplicateGroup { size: number; wasted: number; paths: string[]; modified: number[] }
 
 export interface ScanProgress { files: number; dirs: number; bytes: number; current: string; phase: "scanning" | "analyzing" }
@@ -89,7 +97,7 @@ export interface BatchView {
   in_trash: number;
   total: number;
   entry_count: number;
-  /** Space this cleanup took off the drive (not counting restored items). */
+  /** Space this cleanup gave back. Items still in the trash don't count. */
   freed: number;
   restored: number;
   purged: number;
@@ -103,7 +111,10 @@ export interface HistoryView {
   in_trash: number;
   auto_purge_days: number;
   batches: BatchView[];
-  freed: { created: number; freed: number }[];
+  /** Each time space came back: the trash was emptied, or a command ran. */
+  freed: { at: number; freed: number }[];
+  /** Cleanups ever run, not counting fully restored ones. */
+  cleanups: number;
   /** A repaired history or a settled interrupted cleanup; shown until dismissed. */
   notice: string | null;
 }
@@ -138,7 +149,7 @@ export type Palette = Record<string, string>;
 
 export interface AppInfo { version: string; os: string; repo: string; log_path: string | null }
 
-export interface SearchHit { path: string; size: number; is_dir: boolean; index_path: number[] | null }
+export interface SearchHit extends PathGuard { path: string; size: number; is_dir: boolean; index_path: number[] | null }
 
 export const api = {
   listDrives: () => invoke<Drive[]>("list_drives"),
@@ -163,6 +174,7 @@ export const api = {
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   ignorePath: (path: string) => invoke<void>("ignore_path", { path }),
+  unignorePath: (path: string) => invoke<void>("unignore_path", { path }),
   isAdmin: () => invoke<boolean>("is_admin"),
   relaunchAsAdmin: () => invoke<void>("relaunch_as_admin"),
   backgroundStatus: () => invoke<BackgroundStatus>("get_background_status"),

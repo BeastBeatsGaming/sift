@@ -26,7 +26,7 @@ pub enum Context {
 }
 
 pub const REGEN_RULES: &[RegenRule] = &[
-    RegenRule { id: "node_modules", dir_name: "node_modules", context: Context::Any, label: "npm/yarn/pnpm dependencies", how: "Quarantine for dormant projects; `npm install` restores them.", safety: Safety::Review },
+    RegenRule { id: "node_modules", dir_name: "node_modules", context: Context::Any, label: "npm/yarn/pnpm dependencies", how: "Move these to trash for projects you're not working on; `npm install` brings them back.", safety: Safety::Review },
     RegenRule { id: "next_cache", dir_name: ".next", context: Context::Any, label: "Next.js build cache", how: "Rebuilt on the next `npm run dev` or `build`.", safety: Safety::Safe },
     RegenRule { id: "turbo_cache", dir_name: ".turbo", context: Context::Any, label: "Turborepo cache", how: "Rebuilt automatically.", safety: Safety::Safe },
     RegenRule { id: "parcel_cache", dir_name: ".parcel-cache", context: Context::Any, label: "Parcel cache", how: "Rebuilt automatically.", safety: Safety::Safe },

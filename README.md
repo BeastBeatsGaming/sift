@@ -14,17 +14,17 @@ Disk analyzer and cleanup tool for Windows. Find out what's eating your drive, c
 Requires Windows 11 (64-bit).
 
 ## What it does
-- **Overview** — drive usage at a glance, plus how much Sift has freed for you over time.
+- **Overview** — drive usage at a glance, plus how much Sift has freed for you over time. Space counts as freed once the trash is emptied.
 - **Suggestions** — caches, build folders (node_modules, Rust `target/`, Unity/Unreal caches…), temp files and more, grouped by risk. Anything that can't be undone carries a red **NO UNDO** flag.
 - **Explorer** — treemap of every folder by size, with search across the whole scan.
 - **Large files** and **Duplicates** — filter large files by type and age and move several at once; duplicates are confirmed by a full-file hash before anything moves, and you choose which copy to keep.
-- Right-click any file or folder to show it in Explorer, copy its path, ignore it or move it to the trash. Shortcuts: `Ctrl+R` rescan, `Ctrl+F` search, `Ctrl+1…6` tabs, `Ctrl+,` settings.
+- Right-click any file or folder to show it in Explorer, copy its path, ignore it or move it to the trash. Shortcuts: `Ctrl+R` rescan, `Ctrl+F` search, `Ctrl+1…6` tabs, `Ctrl+,` settings, `Backspace` up one folder.
 - Sift remembers your last scan, so it opens straight to your results.
-- **History** — every cleanup, with Undo.
+- **History** — every cleanup. Restore it, or empty the trash to free the space.
 - **Background scan** (optional, off by default) — runs from the tray and notifies you when there's a lot to reclaim.
 
 ## Is it safe?
-Cleanups don't delete anything right away. Files are moved to a hidden `.sift-trash` folder on the same drive, so **Undo** restores them exactly. Space is actually freed when you clear a batch from History, or automatically after 14 days. Sift refuses to touch drive roots, Windows, Program Files, your profile folders and system files like the page file.
+Cleanups don't delete anything right away. Files are moved to a hidden `.sift-trash` folder on the same drive, so **Undo** or **Restore** puts them back exactly. Space is freed when you empty the trash in History, or automatically after 14 days (change this in Settings). Sift never moves drive roots, Windows, the Program Files and ProgramData folders, account folders under Users, or system files like the page file. You can still open those folders and clean up inside, except in Windows; for anything in Program Files or ProgramData it warns you to uninstall the program first.
 
 A few suggestions are carried out by another tool instead — a cache command (`npm cache clean`, `docker system prune`…), Windows Settings, or emptying the Recycle Bin. Those skip `.sift-trash` and **can't be undone**, so they're marked **NO UNDO** in red and ask before running. Docker cleanup keeps your volumes.
 
@@ -53,12 +53,12 @@ Dev shortcut: `VITE_SIFT_AUTOSCAN=D:\some\folder npm run tauri dev` scans that f
 
 ### Cleanup and undo
 Cleanups move items into `<drive>:\.sift-trash\<batch>\` (hidden) on the same drive —
-an instant rename, so Undo restores them exactly. Each batch folder holds a
+an instant rename, so Undo and Restore put them back exactly. Each batch folder holds a
 `manifest.json` listing original paths. Space is freed when a batch is deleted
-from History, or automatically after 14 days (`AUTO_PURGE_DAYS` in
-`src-tauri/src/cleanup.rs`). Commands (`npm cache clean` etc.) are logged in
+from History, or automatically after 14 days (`auto_purge_days` in
+Settings), and only then counts as freed (`Entry::purged_at`). Commands (`npm cache clean` etc.) are logged in
 History but can't be undone. `crates/sift-core/src/protect.rs` lists what Sift
-refuses to move (drive roots, Windows/Program Files/profile folders, page and
+refuses to move (drive roots, Windows, the Program Files/ProgramData/account folders themselves, page and
 hibernation files).
 
 ### Adding a cleanup rule

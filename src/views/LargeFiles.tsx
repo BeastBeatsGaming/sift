@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, type FileEntry } from "../api";
-import { RevealButton, Empty, si } from "../components/ui";
+import { api } from "../api";
+import { MoreButton } from "../components/menu";
+import { Empty, LoadError, Loading, RevealButton, si, useLoad } from "../components/ui";
 import { TrashButton, useTrash } from "../components/TrashButton";
 import { usePathMenu } from "../components/pathMenu";
-import { ago, basename, bytes, category, count, dirname } from "../format";
+import { ago, basename, bytes, category, count, dirname, plural } from "../format";
 
 const AGES: { key: string; label: string; days: number }[] = [
   { key: "any", label: "Any age", days: 0 },
@@ -13,8 +14,7 @@ const AGES: { key: string; label: string; days: number }[] = [
 ];
 
 export function LargeFiles({ version }: { version: number }) {
-  const [files, setFiles] = useState<FileEntry[] | null>(null);
-  const [err, setErr] = useState<string | null>(null);
+  const { data: files, error, retry } = useLoad(() => api.bigFiles(500), version);
   const [q, setQ] = useState("");
   const [type, setType] = useState("all");
   const [age, setAge] = useState("any");
@@ -22,16 +22,10 @@ export function LargeFiles({ version }: { version: number }) {
   const trash = useTrash();
   const pathMenu = usePathMenu();
 
+  // drop picks that were moved meanwhile
   useEffect(() => {
-    api
-      .bigFiles(500)
-      .then((f) => {
-        setFiles(f);
-        // drop picks that were moved meanwhile
-        setPicked((p) => new Set([...p].filter((x) => f.some((y) => y.path === x))));
-      })
-      .catch((e) => setErr(String(e)));
-  }, [version]);
+    if (files) setPicked((p) => new Set([...p].filter((x) => files.some((y) => y.path === x))));
+  }, [files]);
 
   const types = useMemo(() => {
     const m = new Map<string, number>();
@@ -39,8 +33,8 @@ export function LargeFiles({ version }: { version: number }) {
     return [...m.entries()].sort((a, b) => b[1] - a[1]);
   }, [files]);
 
-  if (err) return <div className="page notice notice-alert">{err}</div>;
-  if (!files) return <div className="page muted">Loading…</div>;
+  if (error) return <LoadError what="Couldn't load large files" error={error} retry={retry} />;
+  if (!files) return <Loading rows={8} tall />;
 
   const needle = q.toLowerCase();
   const cutoff = Date.now() / 1000 - (AGES.find((a) => a.key === age)?.days ?? 0) * 86400;
@@ -53,7 +47,10 @@ export function LargeFiles({ version }: { version: number }) {
   // only files on screen are acted on: picks hidden by a filter wait until they're shown again
   const pickedFiles = shown.filter((f) => picked.has(f.path));
   const pickedSize = pickedFiles.reduce((a, f) => a + f.size, 0);
-  const allShownPicked = shown.length > 0 && shown.every((f) => picked.has(f.path));
+  // "Select shown" leaves out Windows files, which can't be moved, and files that
+  // carry a warning (programs, app data, games): those are ticked one by one
+  const movable = shown.filter((f) => !f.protected && !f.caution);
+  const allShownPicked = movable.length > 0 && movable.every((f) => picked.has(f.path));
 
   function toggle(path: string) {
     const next = new Set(picked);
@@ -63,22 +60,25 @@ export function LargeFiles({ version }: { version: number }) {
 
   function toggleShown() {
     const next = new Set(picked);
-    for (const f of shown) allShownPicked ? next.delete(f.path) : next.add(f.path);
+    for (const f of movable) allShownPicked ? next.delete(f.path) : next.add(f.path);
     setPicked(next);
   }
 
   async function trashPicked() {
-    const label = `${count(pickedFiles.length)} large file${pickedFiles.length === 1 ? "" : "s"}`;
-    if (await trash(pickedFiles.map((f) => f.path), pickedSize, label)) {
+    const one = pickedFiles.length === 1;
+    const label = one ? basename(pickedFiles[0].path) : plural(pickedFiles.length, "large file");
+    const risky = pickedFiles.filter((f) => f.caution);
+    const caution = risky.length === 0 ? null : one ? risky[0].caution : `${plural(risky.length, "file is", "files are")} in program, app data or game folders. Moving them can break the program they belong to, so uninstall it first if you no longer use it. Program files may need Sift to run as administrator.`;
+    if (await trash(pickedFiles.map((f) => f.path), pickedSize, label, caution)) {
       const moved = new Set(pickedFiles.map((f) => f.path));
       setPicked(new Set([...picked].filter((p) => !moved.has(p))));
     }
   }
 
   return (
-    <div className="page">
+    <div className={`page ${pickedFiles.length > 0 ? "with-bulk" : ""}`}>
       <div className="toolbar">
-        <input className="search grow" data-search placeholder="FILTER BY NAME OR FOLDER…  (CTRL+F)" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className="search grow" data-search aria-label="Filter large files" placeholder="Filter by name or folder (Ctrl+F)" value={q} onChange={(e) => setQ(e.target.value)} />
         <select className="select" value={type} onChange={(e) => setType(e.target.value)} aria-label="File type">
           <option value="all">All types</option>
           {types.map(([t, b]) => (
@@ -97,46 +97,61 @@ export function LargeFiles({ version }: { version: number }) {
       </div>
 
       <div className="section-head">
-        <label className="select-all">
+        <label className="select-all" title="Leaves out files in program, app data and game folders. Tick those one by one.">
           <input
             type="checkbox"
             checked={allShownPicked}
             ref={(el) => {
-              if (el) el.indeterminate = !allShownPicked && shown.some((f) => picked.has(f.path));
+              if (el) el.indeterminate = !allShownPicked && movable.some((f) => picked.has(f.path));
             }}
             onChange={toggleShown}
-            disabled={shown.length === 0}
+            disabled={movable.length === 0}
           />
-          SELECT {count(shown.length)} SHOWN
+          Select {count(movable.length)} shown
         </label>
-        <span className="mono small dim">{bytes(shown.reduce((a, f) => a + f.size, 0))} IN VIEW</span>
+        <span className="mono small muted">{bytes(shown.reduce((a, f) => a + f.size, 0))} in view</span>
       </div>
 
-      {shown.length === 0 && <Empty>No files match.</Empty>}
-      <div className="card list files-list stagger">
-        {shown.map((f, i) => (
-          <div
-            className={`row ${picked.has(f.path) ? "picked" : ""}`}
-            key={f.path}
-            style={si(i)}
-            onContextMenu={(e) => pathMenu(e, { path: f.path, size: f.size, label: basename(f.path) })}
-          >
-            <label className="row-main item-pick">
-              <input type="checkbox" checked={picked.has(f.path)} onChange={() => toggle(f.path)} />
-              <span className="row-main">
-                <span>{basename(f.path)}</span>
-                <span className="path muted small" title={f.path}>
-                  {dirname(f.path)}
-                </span>
-              </span>
-            </label>
-            <span className="muted small num">{ago(f.modified)}</span>
-            <span className="num">{bytes(f.size)}</span>
-            <RevealButton path={f.path} />
-            <TrashButton path={f.path} size={f.size} label={basename(f.path)} />
+      {shown.length === 0 ? (
+        <Empty>{files.length === 0 ? "No large files in this scan." : "No files match these filters."}</Empty>
+      ) : (
+        <div className="card list files-list">
+          <div className="row list-head">
+            <span className="hud-label">Name</span>
+            <span className="hud-label right">Modified</span>
+            <span className="hud-label right">Size</span>
+            <span />
           </div>
-        ))}
-      </div>
+          <div className="stagger">
+            {shown.map((f, i) => {
+              const name = basename(f.path);
+              const menu = (e: React.MouseEvent) => pathMenu(e, { path: f.path, size: f.size, label: name, guard: f });
+              return (
+                <div className={`row ${picked.has(f.path) ? "picked" : ""}`} key={f.path} style={si(i)} onContextMenu={menu}>
+                  <label className="row-main item-pick">
+                    <input type="checkbox" checked={picked.has(f.path)} disabled={!!f.protected} onChange={() => toggle(f.path)} />
+                    <span className="row-main">
+                      <span className="ellipsis" title={name}>
+                        {name}
+                      </span>
+                      <span className="path muted small" title={f.path}>
+                        {dirname(f.path)}
+                      </span>
+                    </span>
+                  </label>
+                  <span className="muted small num">{ago(f.modified)}</span>
+                  <span className="num">{bytes(f.size)}</span>
+                  <span className="row-actions">
+                    <RevealButton path={f.path} />
+                    <TrashButton path={f.path} size={f.size} label={name} guard={f} />
+                    <MoreButton label={name} onOpen={menu} />
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {pickedFiles.length > 0 && (
         <div className="bulk-bar">
@@ -147,7 +162,7 @@ export function LargeFiles({ version }: { version: number }) {
             Clear
           </button>
           <button className="btn btn-sm" onClick={trashPicked}>
-            Move to .sift-trash
+            Move to trash
           </button>
         </div>
       )}

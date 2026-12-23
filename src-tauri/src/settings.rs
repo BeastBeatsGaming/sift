@@ -118,9 +118,45 @@ pub fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
 pub fn ignore_path(app: AppHandle, path: String) -> Result<(), String> {
     let mut s = current(&app);
     if !s.ignored.contains(&path) {
-        s.ignored.push(path);
+        s.ignored.push(path.clone());
     }
-    save_settings(app, s)
+    // keep the report as it is now, for Undo
+    let before = {
+        let state = app.state::<AppState>();
+        let g = state.data.read().unwrap();
+        g.as_ref().map(|l| l.report.clone())
+    };
+    save_settings(app.clone(), s)?;
+    if let Some(l) = app.state::<AppState>().data.write().unwrap().as_mut() {
+        l.undo_ignore = before.map(|r| (path, r));
+    }
+    Ok(())
+}
+
+/// Take a path off the ignore list again. Its suggestions come back at once
+/// when nothing has changed since it was ignored, else with the next scan.
+#[tauri::command]
+pub fn unignore_path(app: AppHandle, path: String) -> Result<(), String> {
+    let mut s = current(&app);
+    s.ignored.retain(|p| *p != path);
+    save_settings(app.clone(), s)?;
+    let restored = {
+        let state = app.state::<AppState>();
+        let mut g = state.data.write().unwrap();
+        match g.as_mut() {
+            Some(l) if l.undo_ignore.as_ref().is_some_and(|(p, _)| *p == path) => {
+                l.report = l.undo_ignore.take().expect("checked above").1;
+                true
+            }
+            _ => false,
+        }
+    };
+    if !restored {
+        let _ = app.emit("data://stale", ());
+    }
+    let _ = app.emit("data://changed", ());
+    crate::commands::persist(&app);
+    Ok(())
 }
 
 fn apply_ignored(app: &AppHandle, paths: &[PathBuf]) {

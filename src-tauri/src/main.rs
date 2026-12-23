@@ -84,6 +84,7 @@ fn main() {
             settings::get_settings,
             settings::save_settings,
             settings::ignore_path,
+            settings::unignore_path,
             settings::is_admin,
             settings::relaunch_as_admin,
             settings::get_palette,

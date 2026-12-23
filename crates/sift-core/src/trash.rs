@@ -41,6 +41,10 @@ pub struct Entry {
     pub stored: PathBuf,
     pub bytes: u64,
     pub state: EntryState,
+    /// Unix seconds when it was deleted for good. Missing in history files
+    /// written before Sift kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purged_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +69,37 @@ impl Batch {
         match &self.kind {
             BatchKind::Quarantine { entries } => entries.iter().filter(|e| e.state == EntryState::InTrash).map(|e| e.bytes).sum(),
             BatchKind::Command { .. } => 0,
+        }
+    }
+
+    /// Space this cleanup gave back, as (Unix seconds, bytes). A move to the
+    /// trash stays on the same drive and frees nothing, so moved items count
+    /// when they are purged and commands when they ran. Items purged before
+    /// `purged_at` existed fall back to the cleanup's own date.
+    pub fn freed_points(&self) -> Vec<(i64, u64)> {
+        match &self.kind {
+            BatchKind::Quarantine { entries } => {
+                let mut by_time = std::collections::BTreeMap::new();
+                for e in entries.iter().filter(|e| e.state == EntryState::Purged) {
+                    *by_time.entry(e.purged_at.unwrap_or(self.created)).or_insert(0) += e.bytes;
+                }
+                by_time.into_iter().filter(|p| p.1 > 0).collect()
+            }
+            BatchKind::Command { freed, .. } if *freed > 0 => vec![(self.created, *freed)],
+            BatchKind::Command { .. } => Vec::new(),
+        }
+    }
+
+    pub fn bytes_freed(&self) -> u64 {
+        self.freed_points().iter().map(|p| p.1).sum()
+    }
+
+    /// Whether it belongs in the "Cleanups" count: something was cleared and
+    /// not all of it was put back.
+    pub fn is_cleanup(&self) -> bool {
+        match &self.kind {
+            BatchKind::Quarantine { entries } => entries.iter().any(|e| e.state != EntryState::Restored),
+            BatchKind::Command { freed, .. } => *freed > 0,
         }
     }
 }
@@ -537,7 +572,7 @@ impl Trash {
                 continue;
             }
             let dest = slot.join(src.file_name().unwrap_or_default());
-            plan.push(Entry { original: src, stored: dest, bytes, state: EntryState::Pending });
+            plan.push(Entry { original: src, stored: dest, bytes, state: EntryState::Pending, purged_at: None });
         }
         if plan.is_empty() {
             return out;
@@ -662,6 +697,7 @@ impl Trash {
                 match force_remove(&e.stored) {
                     Ok(()) => {
                         e.state = EntryState::Purged;
+                        e.purged_at = Some(now());
                         out.done += 1;
                         out.bytes += e.bytes;
                     }

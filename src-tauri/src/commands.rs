@@ -18,6 +18,9 @@ pub struct Loaded {
     pub scan: ScanResult,
     pub report: Report,
     pub disk: Option<(u64, u64)>, // (total, free)
+    /// The report as it was just before the last "never suggest this", so Undo
+    /// can bring the rows back without a rescan. Dropped once anything moves.
+    pub undo_ignore: Option<(String, Report)>,
 }
 
 #[derive(Default)]
@@ -151,7 +154,7 @@ pub fn start_scan(app: AppHandle, state: State<'_, AppState>, path: String) -> R
             st.elapsed_ms,
             report.suggestions.len()
         ));
-        *state.data.write().unwrap() = Some(Loaded { scan, report, disk });
+        *state.data.write().unwrap() = Some(Loaded { scan, report, disk, undo_ignore: None });
         *state.running.lock().unwrap() = None;
         let _ = app.emit("scan://done", ());
         persist(&app);
@@ -221,7 +224,7 @@ pub fn restore_last(app: &AppHandle) {
             }
             let disk = disk_for(&scan.root_path);
             crate::diag::info(format!("restored last scan · {} · {} ms", scan.root_path.display(), started.elapsed().as_millis()));
-            *g = Some(Loaded { scan, report, disk });
+            *g = Some(Loaded { scan, report, disk, undo_ignore: None });
         }
         let _ = app.emit("scan://done", ());
     });
@@ -288,6 +291,19 @@ pub fn get_suggestions(state: State<'_, AppState>) -> Result<Vec<SuggestionView>
         .collect())
 }
 
+/// What the UI may offer for a path.
+#[derive(Serialize)]
+pub struct PathGuard {
+    /// Set when the path can't be moved: why.
+    protected: Option<String>,
+    /// Movable, but worth a warning first.
+    caution: Option<&'static str>,
+}
+
+fn guard_of(path: &Path, roots: &[(PathBuf, protect::Guarded)]) -> PathGuard {
+    PathGuard { protected: protect::protected_reason_in(path, roots), caution: protect::caution_in(path, roots) }
+}
+
 #[derive(Serialize)]
 pub struct ChildView {
     index: u32,
@@ -297,6 +313,8 @@ pub struct ChildView {
     regen_rule: Option<&'static str>,
     has_children: bool,
     denied: bool,
+    #[serde(flatten)]
+    guard: PathGuard,
 }
 
 #[derive(Serialize)]
@@ -324,8 +342,8 @@ pub fn get_dir(state: State<'_, AppState>, path: Vec<u32>) -> Result<DirView, St
         full.push(&node.name);
         crumbs.push(node.name.clone());
     }
+    let roots = protect::software_roots();
     Ok(DirView {
-        full_path: full,
         crumbs,
         size: node.size,
         own_bytes: node.own_bytes,
@@ -345,16 +363,27 @@ pub fn get_dir(state: State<'_, AppState>, path: Vec<u32>) -> Result<DirView, St
                 regen_rule: c.regen_rule,
                 has_children: !c.children.is_empty(),
                 denied: c.denied,
+                guard: guard_of(&full.join(&c.name), &roots),
             })
             .collect(),
+        full_path: full,
     })
 }
 
+#[derive(Serialize)]
+pub struct BigFileView {
+    #[serde(flatten)]
+    file: FileEntry,
+    #[serde(flatten)]
+    guard: PathGuard,
+}
+
 #[tauri::command]
-pub fn get_big_files(state: State<'_, AppState>, limit: usize) -> Result<Vec<FileEntry>, String> {
+pub fn get_big_files(state: State<'_, AppState>, limit: usize) -> Result<Vec<BigFileView>, String> {
     let g = state.data.read().unwrap();
     let l = g.as_ref().ok_or("No scan yet")?;
-    Ok(l.scan.big_files.iter().take(limit).cloned().collect())
+    let roots = protect::software_roots();
+    Ok(l.scan.big_files.iter().take(limit).map(|f| BigFileView { guard: guard_of(&f.path, &roots), file: f.clone() }).collect())
 }
 
 #[tauri::command]
@@ -393,6 +422,14 @@ pub struct SearchHit {
     index_path: Option<Vec<u32>>,
 }
 
+#[derive(Serialize)]
+pub struct SearchView {
+    #[serde(flatten)]
+    hit: SearchHit,
+    #[serde(flatten)]
+    guard: PathGuard,
+}
+
 fn search_dirs(node: &DirNode, path: &mut PathBuf, idx: &mut Vec<u32>, q: &str, out: &mut Vec<SearchHit>) {
     for (i, c) in node.children.iter().enumerate() {
         path.push(&c.name);
@@ -409,7 +446,7 @@ fn search_dirs(node: &DirNode, path: &mut PathBuf, idx: &mut Vec<u32>, q: &str, 
 /// Folders anywhere in the scan, and large files, whose name contains `query`.
 /// Largest first. Small files aren't kept per file, so they can't be found.
 #[tauri::command]
-pub fn search(state: State<'_, AppState>, query: String, limit: usize) -> Result<Vec<SearchHit>, String> {
+pub fn search(state: State<'_, AppState>, query: String, limit: usize) -> Result<Vec<SearchView>, String> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Ok(Vec::new());
@@ -426,5 +463,6 @@ pub fn search(state: State<'_, AppState>, query: String, limit: usize) -> Result
     }
     out.sort_unstable_by(|a, b| b.size.cmp(&a.size));
     out.truncate(limit.min(500));
-    Ok(out)
+    let roots = protect::software_roots();
+    Ok(out.into_iter().map(|hit| SearchView { guard: guard_of(&hit.path, &roots), hit }).collect())
 }

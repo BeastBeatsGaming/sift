@@ -448,7 +448,7 @@ fn interrupted_cleanup_is_settled_on_reopen() {
     fs::create_dir_all(&slot_a).unwrap();
     fs::create_dir_all(&slot_b).unwrap();
     fs::rename(&moved_src, slot_a.join("scene.blend1")).unwrap();
-    let entry = |o: &Path, s: std::path::PathBuf| Entry { original: o.to_path_buf(), stored: s, bytes: 10, state: EntryState::Pending };
+    let entry = |o: &Path, s: std::path::PathBuf| Entry { original: o.to_path_buf(), stored: s, bytes: 10, state: EntryState::Pending, purged_at: None };
     let h = History {
         batches: vec![Batch {
             id: "b1".into(),
@@ -731,4 +731,133 @@ fn recovery_leaves_items_on_an_unplugged_drive_alone() {
     let mut tr = trash_in(&t);
     tr.recover_from_manifests(&[]);
     assert_eq!(tr.bytes_in_trash(), 10, "can't be checked, so not written off");
+}
+
+// ------------------------------------------------------------- freed totals
+
+#[test]
+fn space_counts_as_freed_only_once_the_trash_is_emptied() {
+    let t = fixture();
+    let mut tr = trash_in(&t);
+    let id = tr.quarantine("two", &[(t.path().join("art/scene.blend1"), 1200), (t.path().join("media/other.mp4"), 2500)], false).batch_id.unwrap();
+    let b = &tr.history().batches[0];
+    assert_eq!(b.bytes_freed(), 0, "a move to the trash frees nothing");
+    assert!(b.freed_points().is_empty());
+
+    let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    tr.purge(&id).unwrap();
+    let b = &tr.history().batches[0];
+    assert_eq!(b.bytes_freed(), 3700);
+    let points = b.freed_points();
+    assert_eq!(points.iter().map(|p| p.1).sum::<u64>(), 3700);
+    assert!(points.iter().all(|p| p.0 >= before), "counted when it was emptied, not when it was moved");
+    // and the date survives a restart
+    drop(tr);
+    assert_eq!(trash_in(&t).history().batches[0].freed_points(), points);
+}
+
+#[test]
+fn restored_items_never_count_as_freed() {
+    let t = fixture();
+    let mut tr = trash_in(&t);
+    let id = tr.quarantine("one", &[(t.path().join("art/scene.blend1"), 1200)], false).batch_id.unwrap();
+    assert!(tr.history().batches[0].is_cleanup());
+    tr.restore(&id).unwrap();
+    assert_eq!(tr.history().batches[0].bytes_freed(), 0);
+    assert!(!tr.history().batches[0].is_cleanup(), "a fully restored cleanup isn't counted");
+}
+
+#[test]
+fn history_from_before_purge_dates_keeps_its_totals() {
+    // 0.1.0 / early 0.2.0 files: no `purged_at`, so the cleanup's own date is all there is
+    let json = serde_json::json!({ "batches": [
+        { "id": "a", "created": 100, "label": "x", "kind": "quarantine", "entries": [
+            { "original": "/x/1", "stored": "/t/a/0/1", "bytes": 10, "state": "purged" },
+            { "original": "/x/2", "stored": "/t/a/1/2", "bytes": 20, "state": "in_trash" },
+            { "original": "/x/3", "stored": "/t/a/2/3", "bytes": 40, "state": "restored" }] },
+        { "id": "b", "created": 200, "label": "y", "kind": "command", "program": "npm", "args": [], "exit_code": 0, "output": "", "freed": 7 }
+    ] });
+    let h: crate::trash::History = serde_json::from_value(json).unwrap();
+    assert_eq!(h.batches[0].freed_points(), vec![(100, 10)]);
+    assert_eq!(h.batches[1].freed_points(), vec![(200, 7)]);
+}
+
+// ------------------------------------------------- what Explorer may offer
+
+/// A made-up PC, so the lock rules can be tested anywhere.
+fn fake_pc() -> (std::path::PathBuf, Vec<(std::path::PathBuf, crate::protect::Guarded)>) {
+    let c = std::path::PathBuf::from(if cfg!(windows) { "Q:\\" } else { "/q" });
+    let roots = crate::protect::software_roots_from(|var| match var {
+        "SystemRoot" => Some(c.join("Windows")),
+        "ProgramFiles" => Some(c.join("Program Files")),
+        "ProgramData" => Some(c.join("ProgramData")),
+        "LOCALAPPDATA" => Some(c.join("Users/me/AppData/Local")),
+        _ => None,
+    });
+    (c, roots)
+}
+
+#[test]
+fn the_main_software_folders_stay_locked() {
+    use crate::protect::protected_reason_in;
+    let (c, roots) = fake_pc();
+    for p in [
+        "Windows",
+        "Program Files",
+        "ProgramData",
+        // shared by every program, or part of Windows itself
+        "Program Files/Common Files",
+        "Program Files/WindowsApps",
+        "Program Files/WindowsApps/Microsoft.Paint_1.0",
+        "Program Files/Windows Defender",
+        "ProgramData/Microsoft",
+        "ProgramData/Microsoft/Crypto/Keys",
+        "ProgramData/Package Cache",
+    ] {
+        assert!(protected_reason_in(&c.join(p), &roots).is_some(), "{p}");
+    }
+    for p in ["Games", "Users/me/Videos/a.mp4", "Users/me/AppData/Local/SomeApp/Cache"] {
+        assert_eq!(protected_reason_in(&c.join(p), &roots), None, "{p}");
+    }
+}
+
+#[test]
+fn leftovers_of_a_program_can_be_moved_by_hand_with_a_warning() {
+    use crate::protect::{caution_in, guarded_in, protected_reason_in, Guarded};
+    let (c, roots) = fake_pc();
+    for p in ["Program Files/OldApp", "Program Files/OldApp/data/big.pak", "Program Files/Common Files/OldApp", "ProgramData/OldApp", "ProgramData/Package Cache/{1}", "Program Files/Microsoft Office"] {
+        let p = c.join(p);
+        assert_eq!(protected_reason_in(&p, &roots), None, "{}", p.display());
+        assert!(caution_in(&p, &roots).unwrap().contains("uninstall"), "{}", p.display());
+        // and suggestions still never include it
+        assert_eq!(guarded_in(&p, &roots), Some(Guarded::ProgramFiles), "{}", p.display());
+    }
+}
+
+#[test]
+fn every_windows_account_folder_is_locked_but_not_its_contents() {
+    use crate::protect::is_account_folder_in;
+    let c = std::path::PathBuf::from(if cfg!(windows) { "Q:\\" } else { "/q" });
+    let env = |var: &str| match var {
+        "USERPROFILE" => Some(c.join("Users/me")),
+        "PUBLIC" => Some(c.join("Users/Public")),
+        _ => None,
+    };
+    for p in ["Users/me", "Users/someone else", "Users/Public", "Users/Default"] {
+        assert!(is_account_folder_in(&c.join(p), env), "{p}");
+    }
+    for p in ["Users/me/Downloads", "Users/someone else/Downloads/a.iso", "Games", "Users backup/me"] {
+        assert!(!is_account_folder_in(&c.join(p), env), "{p}");
+    }
+    // a profile kept directly on a drive must not lock everything beside it
+    let root = std::path::PathBuf::from(if cfg!(windows) { "Q:\\" } else { "/" });
+    let at_root = |var: &str| (var == "USERPROFILE").then(|| root.join("me"));
+    assert!(!is_account_folder_in(&root.join("Games"), at_root));
+}
+
+#[test]
+fn folders_holding_the_user_profile_are_protected() {
+    use crate::protect::protected_reason_in;
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from).unwrap();
+    assert!(protected_reason_in(&home, &[]).is_some());
 }

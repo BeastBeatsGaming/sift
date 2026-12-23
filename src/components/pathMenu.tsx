@@ -1,34 +1,33 @@
 import type { MouseEvent } from "react";
-import { api } from "../api";
+import { api, type PathGuard } from "../api";
 import { copyText } from "../meta";
 import { useFeedback } from "./feedback";
+import { useIgnore } from "./ignore";
 import { useContextMenu, type MenuItem } from "./menu";
 import { useTrash } from "./TrashButton";
 
-/** Right-click menu for any file or folder row. */
+/** Row menu for any file or folder. */
 export function usePathMenu() {
   const menu = useContextMenu();
   const trash = useTrash();
+  const ignore = useIgnore();
   const fb = useFeedback();
-  return (e: MouseEvent, p: { path: string; size: number; label: string; before?: MenuItem[] }) =>
+  return (e: MouseEvent, p: { path: string; size: number; label: string; guard: PathGuard; before?: MenuItem[] }) => {
+    const why = p.guard.protected ? `${p.guard.protected}.` : undefined;
     menu(e, [
       ...(p.before ?? []),
-      { label: "Show in Explorer", onClick: () => api.reveal(p.path).catch((x) => fb.toast({ text: String(x), tone: "warn" })) },
+      { label: "Show in Explorer", onClick: () => api.reveal(p.path).catch((x) => fb.error("Couldn't open Explorer", x)) },
       {
         label: "Copy path",
         onClick: () =>
           copyText(p.path)
             .then(() => fb.toast({ text: "Path copied" }))
-            .catch((x) => fb.toast({ text: String(x), tone: "warn" })),
+            .catch((x) => fb.error("Couldn't copy the path", x)),
       },
-      {
-        label: "Never suggest this",
-        onClick: () =>
-          api
-            .ignorePath(p.path)
-            .then(() => fb.toast({ text: `Ignoring ${p.path}`, detail: ["Undo in Settings → Ignored paths"] }))
-            .catch((x) => fb.toast({ text: String(x), tone: "warn" })),
-      },
-      { label: "Move to .sift-trash…", danger: true, onClick: () => void trash([p.path], p.size, p.label) },
+      { label: "Never suggest this", disabled: !!why, title: why, onClick: () => void ignore(p.path) },
+      why
+        ? { label: "Can't be moved", disabled: true, title: why, onClick: () => {} }
+        : { label: "Move to trash…", onClick: () => void trash([p.path], p.size, p.label, p.guard.caution) },
     ]);
+  };
 }

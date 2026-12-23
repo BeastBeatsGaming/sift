@@ -5,6 +5,8 @@ import { checkForUpdate, markUpdateSeen, notesPreview, updateSeen, type Release 
 import { applyPalette } from "./theme";
 import { Topbar, type TabDef } from "./components/Topbar";
 import { useFeedback } from "./components/feedback";
+import { AutoPurgeDays } from "./components/TrashButton";
+import { describeError } from "./errors";
 import { SettingsView } from "./views/SettingsView";
 import { bytes, since } from "./format";
 import { summarizeFreed, type FreedSummary } from "./freed";
@@ -18,7 +20,7 @@ import { Duplicates } from "./views/Duplicates";
 import { History } from "./views/History";
 
 type Tab = "overview" | "suggestions" | "explorer" | "files" | "duplicates" | "history";
-type Phase = { kind: "home" } | { kind: "scanning"; root: string } | { kind: "results" };
+type Phase = { kind: "home" } | { kind: "scanning"; root: string; used: number | null } | { kind: "results" };
 
 const TAB_ORDER: Tab[] = ["overview", "suggestions", "explorer", "files", "duplicates", "history"];
 /** Results older than this get a "from your last scan" note. */
@@ -33,9 +35,13 @@ const TITLES: Record<Tab, string> = {
   history: "History",
 };
 
+const dialogOpen = () => document.querySelector(".modal-back, .ctx-menu") !== null;
+
 export default function App() {
   const [phase, setPhase] = useState<Phase>({ kind: "home" });
   const [tab, setTab] = useState<Tab>("overview");
+  /** Suggestion to open when the Suggestions tab is reached from Overview. */
+  const [focusId, setFocusId] = useState<string | null>(null);
   const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
@@ -109,7 +115,7 @@ export default function App() {
       body: (
         <>
           <p>
-            You're on {current}. Download the new installer from GitHub and run it — your settings, history and .sift-trash stay as they are.
+            You're on {current}. Download the new installer from GitHub and run it. Your settings, history and trash stay as they are.
           </p>
           {notes.length > 0 && (
             <div className="release-notes">
@@ -122,7 +128,7 @@ export default function App() {
       ),
       confirm: "Get the update",
     }).then((ok) => {
-      if (ok) api.openUrl(rel.url).catch((e) => fb.toast({ text: String(e), tone: "warn" }));
+      if (ok) api.openUrl(rel.url).catch((e) => fb.error("Couldn't open your browser", e));
     });
   }
 
@@ -135,7 +141,7 @@ export default function App() {
       else if (manual) fb.toast({ text: `You're on the latest version (${current})` });
     } catch (e) {
       setUpdateCheck("failed");
-      if (manual) fb.toast({ text: "Couldn't check for updates", detail: [String(e)], tone: "warn" });
+      if (manual) fb.error("Couldn't check for updates", e);
     }
   }
 
@@ -164,7 +170,7 @@ export default function App() {
     try {
       await api.relaunchAsAdmin();
     } catch (e) {
-      fb.toast({ text: String(e), tone: "warn" });
+      fb.error("Couldn't restart as administrator", e);
     }
   }
 
@@ -172,8 +178,13 @@ export default function App() {
     const off = onScanEvents({
       progress: setProgress,
       done: async () => {
-        const [s, sg] = await Promise.all([api.summary(), api.suggestions()]);
-        showResults(s, sg);
+        try {
+          const [s, sg] = await Promise.all([api.summary(), api.suggestions()]);
+          showResults(s, sg);
+        } catch (e) {
+          setError(describeError("The scan finished but its results couldn't be loaded", e).text);
+          setPhase({ kind: "home" });
+        }
       },
       cancelled: () => setPhase({ kind: "home" }),
     });
@@ -214,9 +225,14 @@ export default function App() {
     try {
       await api.startScan(path);
       lastRoot.current = path;
-      setPhase({ kind: "scanning", root: path });
+      setPhase({ kind: "scanning", root: path, used: null });
+      // for a whole drive, the space in use tells roughly how far along it is
+      const drive = (await api.listDrives().catch(() => [])).find((d) => d.path.toLowerCase() === path.toLowerCase());
+      if (drive) setPhase((p) => (p.kind === "scanning" && p.root === path ? { ...p, used: drive.total - drive.free } : p));
     } catch (e) {
-      setError(String(e));
+      const what = `Couldn't scan ${path}`;
+      if (phase.kind === "home") setError(describeError(what, e).text);
+      else fb.error(what, e);
     }
   }
 
@@ -227,12 +243,13 @@ export default function App() {
         { key: "overview", label: "Overview" },
         { key: "suggestions", label: "Suggestions", count: actionable.length },
         { key: "explorer", label: "Explorer" },
-        { key: "files", label: "Files" },
-        { key: "duplicates", label: "Dupes", count: summary.duplicate_groups },
+        { key: "files", label: TITLES.files },
+        { key: "duplicates", label: TITLES.duplicates, count: summary.duplicate_groups },
         { key: "history", label: "History" },
       ]
     : null;
-  const go = (t: Tab) => {
+  const go = (t: Tab, focus: string | null = null) => {
+    setFocusId(focus);
     setTab(t);
     setShowSettings(false);
   };
@@ -243,6 +260,11 @@ export default function App() {
   keys.current = (e: KeyboardEvent) => {
     const ctrl = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
+    // a dialog or menu is open: nothing behind it should move
+    if (dialogOpen()) {
+      if (k === "f5" || (ctrl && (k === "r" || k === "f"))) e.preventDefault();
+      return;
+    }
     if (k === "f5" || (ctrl && k === "r")) {
       e.preventDefault();
       if (phase.kind === "results" && summary) startScan(lastRoot.current ?? summary.root_path);
@@ -269,7 +291,7 @@ export default function App() {
       setShowSettings((v) => !v);
       return;
     }
-    if (k === "escape" && showSettings && !document.querySelector(".modal-back, .ctx-menu")) {
+    if (k === "escape" && showSettings) {
       setShowSettings(false);
     }
   };
@@ -282,19 +304,19 @@ export default function App() {
   const right = (
     <>
       {update && info && (
-        <button className="chip-update" onClick={() => showUpdate(update, info.version)} title={`Sift ${update.version} is available — you're on ${info.version}`}>
-          <span className="long">UPDATE TO v{update.version}</span>
-          <span className="short">UPDATE</span>
+        <button className="chip-update" onClick={() => showUpdate(update, info.version)} title={`Sift ${update.version} is available. You're on ${info.version}.`}>
+          <span className="long">Update to v{update.version}</span>
+          <span className="short">Update</span>
         </button>
       )}
       {inTrash > 0 && phase.kind !== "scanning" && (
-        <button className="chip-trash" onClick={() => go("history")} title="Moved items waiting in .sift-trash">
-          {bytes(inTrash)} IN TRASH
+        <button className="chip-trash" onClick={() => go("history")} title="Waiting in Sift's trash. Empty it from History to free the space.">
+          {bytes(inTrash)} in trash
         </button>
       )}
-      {admin ? (
-        <span className="chip-admin" title="Running as administrator — system folders are included">
-          ADMIN
+      {phase.kind === "scanning" ? null : admin ? (
+        <span className="chip-admin" title="Running as administrator, so system folders are included">
+          Admin
         </span>
       ) : (
         <button className="top-btn" onClick={runAsAdmin} aria-label="Run as administrator" title="Restart Sift as administrator to read system folders">
@@ -329,74 +351,78 @@ export default function App() {
   );
 
   return (
-    <div className="shell">
-      <Topbar tabs={showSettings ? null : tabs} tab={showSettings ? null : tab} onTab={go} right={right} windowControls={settings?.custom_titlebar ?? true} />
-      <main className="main">
-        {showSettings && settings && phase.kind !== "scanning" && (
-          <div className="results view" key="settings">
-            <div className="page-head">
-              <h1 className="page-title">Settings</h1>
-            </div>
-            <SettingsView
-              settings={settings}
-              onSaved={setSettings}
-              hasPalette={palette !== null}
-              info={info}
-              update={update}
-              updateCheck={updateCheck}
-              onCheckUpdate={() => info && checkUpdate(info.version, true)}
-            />
-          </div>
-        )}
-        {!showSettings && phase.kind === "home" && <Home onScan={startScan} error={error} admin={admin} onAdmin={runAsAdmin} />}
-        {phase.kind === "scanning" && <Scanning root={phase.root} progress={progress} onCancel={() => api.cancelScan()} />}
-        {!showSettings && results && (
-          <div key={`${scanId.current}-${tab}`} className="results view">
-            {tab !== "overview" && (
+    <AutoPurgeDays value={settings?.auto_purge_days ?? 14}>
+      <div className="shell">
+        <Topbar tabs={showSettings ? null : tabs} tab={showSettings ? null : tab} onTab={(t) => go(t)} right={right} windowControls={settings?.custom_titlebar ?? true} />
+        <main className="main">
+          {showSettings && settings && phase.kind !== "scanning" && (
+            <div className="results view" key="settings">
               <div className="page-head">
-                <h1 className="page-title">{TITLES[tab]}</h1>
+                <h1 className="page-title">Settings</h1>
               </div>
-            )}
-            {stale && (
-              <div className="notice stale">
-                Restored items aren't in these results yet.
-                <button className="link" onClick={() => startScan(lastRoot.current ?? summary.root_path)}>
-                  Rescan
-                </button>
-              </div>
-            )}
-            {tab === "overview" && summary.scanned_at > 0 && Date.now() / 1000 - summary.scanned_at > OLD_SCAN_SECS && (
-              <div className="notice last-scan">
-                <span>
-                  Showing your last scan of <span className="mono">{summary.root_path}</span> from {since(summary.scanned_at)}.
-                </span>
-                <span className="grow" />
-                <button className="link" onClick={() => startScan(lastRoot.current ?? summary.root_path)}>
-                  Rescan · Ctrl+R
-                </button>
-              </div>
-            )}
-            {tab === "overview" && (
-              <Overview
-                summary={summary}
-                suggestions={suggestions}
-                freed={freed}
-                inTrash={inTrash}
-                background={settings?.background_scan ?? false}
-                openSettings={() => setShowSettings(true)}
-                goSuggestions={() => go("suggestions")}
-                admin={admin}
-                onAdmin={runAsAdmin}
+              <SettingsView
+                settings={settings}
+                onSaved={setSettings}
+                hasPalette={palette !== null}
+                info={info}
+                update={update}
+                updateCheck={updateCheck}
+                onCheckUpdate={() => info && checkUpdate(info.version, true)}
               />
-            )}
-            {tab === "suggestions" && <Suggestions suggestions={suggestions} onOpenDuplicates={() => go("duplicates")} />}
-            {tab === "explorer" && <Explorer version={version} />}
-            {tab === "files" && <LargeFiles version={version} />}
-            {tab === "duplicates" && <Duplicates version={version} />}
-            {tab === "history" && <History version={version} />}
-          </div>
-        )}
-      </main>
-    </div>
+            </div>
+          )}
+          {!showSettings && phase.kind === "home" && <Home onScan={startScan} error={error} admin={admin} onAdmin={runAsAdmin} />}
+          {phase.kind === "scanning" && <Scanning root={phase.root} used={phase.used} progress={progress} onCancel={() => api.cancelScan()} />}
+          {!showSettings && results && (
+            <div key={`${scanId.current}-${tab}`} className="results view">
+              {tab !== "overview" && (
+                <div className="page-head">
+                  <h1 className="page-title">{TITLES[tab]}</h1>
+                </div>
+              )}
+              {stale && (
+                <div className="notice notice-row">
+                  Restored items aren't in these results yet.
+                  <button className="link" onClick={() => startScan(lastRoot.current ?? summary.root_path)}>
+                    Rescan
+                  </button>
+                </div>
+              )}
+              {tab === "overview" && summary.scanned_at > 0 && Date.now() / 1000 - summary.scanned_at > OLD_SCAN_SECS && (
+                <div className="notice notice-row">
+                  <span>
+                    Showing your last scan of <span className="mono">{summary.root_path}</span> from {since(summary.scanned_at)}.
+                  </span>
+                  <span className="grow" />
+                  <button className="link" title="Ctrl+R" onClick={() => startScan(lastRoot.current ?? summary.root_path)}>
+                    Rescan
+                  </button>
+                </div>
+              )}
+              {tab === "overview" && (
+                <Overview
+                  summary={summary}
+                  suggestions={suggestions}
+                  freed={freed}
+                  inTrash={inTrash}
+                  background={settings?.background_scan ?? false}
+                  openSettings={() => setShowSettings(true)}
+                  goSuggestions={(id) => go("suggestions", id)}
+                  admin={admin}
+                  onAdmin={runAsAdmin}
+                />
+              )}
+              {tab === "suggestions" && <Suggestions suggestions={suggestions} focus={focusId} onOpenDuplicates={() => go("duplicates")} onOpenHistory={() => go("history")} />}
+              {tab === "explorer" && <Explorer version={version} />}
+              {tab === "files" && <LargeFiles version={version} />}
+              {tab === "duplicates" && (
+                <Duplicates version={version} minMb={settings?.duplicate_min_mb ?? 50} enabled={settings?.find_duplicates ?? true} openSettings={() => setShowSettings(true)} />
+              )}
+              {tab === "history" && <History version={version} />}
+            </div>
+          )}
+        </main>
+      </div>
+    </AutoPurgeDays>
   );
 }
